@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 from typing import Any
 
-from build_review_clips import render_review_video
+from build_review_clips import readback_ass, render_review_video
+from song_sofa import require_song_sofa
 from common import (
     VERSION,
     archive_section_results,
@@ -209,6 +210,7 @@ def prepare_section(
     render_video: bool = True,
 ) -> dict[str, Any]:
     context = _section_context(concert_dir, section_id)
+    require_song_sofa(context["section_dir"], context["package"], context["events"])
     artifact_dir = (artifact_dir or _artifact_dir(concert_dir, section_id)).resolve()
     review_dir = (review_dir or _review_dir(concert_dir, section_id)).resolve()
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -303,6 +305,7 @@ def prepare_section(
         encoding="utf-8-sig",
         newline="\n",
     )
+    readback_ass(ass_path, render_ass(sample_events, f"{section_id}-representative"))
     mp4_path = review_dir / "representative.mp4"
     if render_video:
         source = resolve_review_media(
@@ -547,6 +550,7 @@ def _render_outlier_assets(
 ) -> list[dict[str, Any]]:
     if not occurrence_indices:
         return []
+    require_song_sofa(context["section_dir"], context["package"], context["events"])
     group = groups["groups"][0]
     source = resolve_review_media(context["manifest"], context["concert_dir"])
     assets = []
@@ -572,6 +576,7 @@ def _render_outlier_assets(
             end=float(context["section"]["start"]) + end,
             ffmpeg=ffmpeg,
         )
+        readback_ass(ass_path, render_ass(shifted, f"{context['section']['id']}-outlier-{occurrence_index + 1}"))
         assets.append(
             {
                 "occurrence_index": occurrence_index,
@@ -592,6 +597,7 @@ def propose_section(
     render_outliers: bool = True,
 ) -> dict[str, Any]:
     context = _section_context(concert_dir, section_id)
+    require_song_sofa(context["section_dir"], context["package"], context["events"])
     artifact_dir = (artifact_dir or _artifact_dir(concert_dir, section_id)).resolve()
     review_dir = (review_dir or _review_dir(concert_dir, section_id)).resolve()
     groups = _load_artifact(artifact_dir / "repetition_groups.json")

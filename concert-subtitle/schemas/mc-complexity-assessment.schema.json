@@ -20,10 +20,20 @@
     "assessed_at"
   ],
   "properties": {
-    "schema_version": {"const": "0.1.0"},
-    "tool_version": {"type": "string"},
-    "section_id": {"type": "string"},
-    "input_hash": {"type": "string", "minLength": 64, "maxLength": 64},
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "section_id": {
+      "type": "string"
+    },
+    "input_hash": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
     "classification": {
       "enum": [
         "single_speaker",
@@ -31,7 +41,10 @@
         "crowded_multi_speaker"
       ]
     },
-    "speaker_count_estimate": {"type": "integer", "minimum": 1},
+    "speaker_count_estimate": {
+      "type": "integer",
+      "minimum": 1
+    },
     "signals": {
       "type": "array",
       "items": {
@@ -59,12 +72,40 @@
       },
       "uniqueItems": true
     },
-    "risk_level": {"enum": ["low", "medium", "high"]},
-    "manual_conform_required": {"type": "boolean"},
-    "automatic_reflow_policy": {"enum": ["review_required", "draft_only"]},
-    "notes": {"type": "string"},
-    "assessed_by": {"type": "string"},
-    "assessed_at": {"type": "string"}
+    "risk_level": {
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "manual_conform_required": {
+      "type": "boolean"
+    },
+    "automatic_reflow_policy": {
+      "enum": [
+        "review_required",
+        "draft_only"
+      ]
+    },
+    "notes": {
+      "type": "string"
+    },
+    "assessed_by": {
+      "type": "string"
+    },
+    "assessed_at": {
+      "type": "string"
+    },
+    "provisional": {
+      "type": "boolean"
+    },
+    "machine_indicators": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
   },
   "additionalProperties": false
 }

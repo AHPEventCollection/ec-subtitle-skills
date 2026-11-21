@@ -49,6 +49,7 @@ from review_section import (
 from run_section import run_section
 from validate_concert import validate_concert
 from validate_section import validate_section
+from sofa_fixture import seed_sofa
 
 
 def write_valid_song(section_dir: Path) -> None:
@@ -107,6 +108,9 @@ def write_valid_song(section_dir: Path) -> None:
             "instrumental_gaps": [{"start": 8.0, "end": 10.0, "confidence": 0.9}],
         },
     )
+
+
+    seed_sofa(section_dir)
 
 
 def convert_to_valid_mc(section_dir: Path) -> None:
@@ -179,6 +183,7 @@ def bind_package_to_manifest(concert_dir: Path, section_dir: Path) -> None:
     }
     package["input_hash"] = canonical_hash(package_without_hash)
     write_json(section_dir / "input.json", package)
+    seed_sofa(section_dir)
 
 
 class ProjectRoutingTests(unittest.TestCase):
@@ -259,6 +264,7 @@ class ReviewClipTests(unittest.TestCase):
                 patch("build_review_clips.load_manifest", return_value=manifest),
                 patch("build_review_clips.section_directory", return_value=section_dir),
                 patch("build_review_clips.load_events", return_value=events),
+                patch("build_review_clips.verify_delivery_section"),
             ):
                 summaries = build_review_clips(concert_dir)
 
@@ -313,6 +319,7 @@ class ReviewClipTests(unittest.TestCase):
                 patch("build_review_clips.load_manifest", return_value=manifest),
                 patch("build_review_clips.section_directory", return_value=section_dir),
                 patch("build_review_clips.load_events", return_value=events),
+                patch("build_review_clips.verify_delivery_section"),
             ):
                 summaries = build_review_clips(concert_dir)
 
@@ -477,6 +484,7 @@ class SectionGateTests(unittest.TestCase):
             data = read_json(section_dir / "events.json")
             data["events"][0]["end"] = 1.3
             write_json(section_dir / "events.json", data)
+            seed_sofa(section_dir)
             gate = validate_section(section_dir)
             codes = {flag["code"] for flag in gate["review_flags"]}
             self.assertIn("very_short_event_duration", codes)
@@ -539,16 +547,47 @@ class SectionGateTests(unittest.TestCase):
             codes = {failure["code"] for failure in gate["hard_failures"]}
             self.assertIn("missing_mc_complexity_assessment", codes)
 
-    def test_mc_complexity_assessment_requires_audio_review(self) -> None:
+    def test_mc_assessment_without_listening_is_provisional_and_blocks_approval(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             section_dir = Path(temporary) / "mc_01"
             write_valid_song(section_dir)
             convert_to_valid_mc(section_dir)
-            with self.assertRaisesRegex(ValueError, "音频回听"):
-                write_mc_assessment(
-                    section_dir,
-                    evidence_basis={"static_video_frames", "asr_word_timing"},
+            assessment = write_mc_assessment(
+                section_dir,
+                evidence_basis={"static_video_frames", "asr_word_timing"},
+            )
+            self.assertIs(True, assessment["provisional"])
+            self.assertEqual(2, assessment["machine_indicators"]["event_count"])
+            gate = validate_section(section_dir)
+            self.assertEqual("passed", gate["automatic_result"])
+            self.assertIn(
+                "mc_complexity_human_confirmation_pending",
+                [flag["code"] for flag in gate["review_flags"]],
+            )
+            self.assertEqual("needs_review", read_json(section_dir / "status.json")["status"])
+            with self.assertRaisesRegex(ValueError, "临时分级"):
+                record_review(
+                    section_dir, "approve", {"full_section", "continuous_av_playback"}, "", "main"
                 )
+            # Listening evidence replaces the provisional grading and reopens approval
+            confirmed = write_mc_assessment(section_dir, evidence_basis={"audio_review"})
+            self.assertNotIn("provisional", confirmed)
+            validate_section(section_dir)
+            record_review(
+                section_dir, "approve", {"full_section", "continuous_av_playback"}, "", "main"
+            )
+            self.assertEqual("approved", read_json(section_dir / "status.json")["status"])
+
+    def test_claiming_provisional_with_listening_evidence_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            section_dir = Path(temporary) / "mc_01"
+            write_valid_song(section_dir)
+            convert_to_valid_mc(section_dir)
+            assessment = write_mc_assessment(section_dir)
+            assessment["provisional"] = True
+            write_json(section_dir / "evidence" / "mc_complexity_assessment.json", assessment)
+            codes = [f["code"] for f in validate_section(section_dir)["hard_failures"]]
+            self.assertIn("mc_complexity_provisional_mismatch", codes)
 
     def test_mc_display_limit_is_hard_failure_before_review(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -637,6 +676,7 @@ class SectionGateTests(unittest.TestCase):
                 }
             )
             write_json(section_dir / "events.json", events)
+            seed_sofa(section_dir)
             gate = validate_section(section_dir)
             self.assertEqual("passed", gate["automatic_result"])
             codes = {flag["code"] for flag in gate["review_flags"]}
@@ -660,6 +700,7 @@ class SectionGateTests(unittest.TestCase):
                 ]
             }
             write_json(section_dir / "report.json", report)
+            seed_sofa(section_dir)
             gate = validate_section(section_dir)
             self.assertEqual("passed", gate["automatic_result"])
             codes = {flag["code"] for flag in gate["review_flags"]}
@@ -683,6 +724,7 @@ class SectionGateTests(unittest.TestCase):
                 },
             )
             write_json(section_dir / "events.json", events)
+            seed_sofa(section_dir)
             gate = validate_section(section_dir)
             self.assertEqual("passed", gate["automatic_result"])
             codes = {flag["code"] for flag in gate["review_flags"]}

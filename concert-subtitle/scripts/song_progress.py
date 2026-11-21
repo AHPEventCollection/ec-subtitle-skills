@@ -4,8 +4,11 @@ import argparse
 import math
 import statistics
 import subprocess
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from edit_timeline import concat_filter, edit_map, map_timeline, output_duration
 
 from common import (
     VERSION,
@@ -64,7 +67,7 @@ def progress_bar_config(value: dict[str, Any] | None = None) -> dict[str, Any]:
     return bar
 
 
-def timeline_sections(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def timeline_sections(manifest: dict[str, Any], *, apply_edits: bool = True) -> list[dict[str, Any]]:
     """Build presentation-only timeline; never change subtitle sections or approvals."""
     sections = [dict(section) for section in manifest.get("sections", [])]
     presentation = manifest.get("presentation", {})
@@ -98,7 +101,7 @@ def timeline_sections(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     for section in sections:
         start, end = float(section["start"]), float(section["end"])
         kind = overrides.get(section.get("id"), section.get("type"))
-        if kind not in {"song", "mc", "recap", "transition", "mv"}:
+        if kind not in {"song", "mc", "medley", "recap", "transition", "mv"}:
             raise ValueError("不支持的时间线分段类型")
         if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end <= duration:
             raise ValueError("时间线分段区间非法或越界")
@@ -114,13 +117,16 @@ def timeline_sections(manifest: dict[str, Any]) -> list[dict[str, Any]]:
             counters[kind] += 1
             label = f"曲{counters[kind]}" if kind == "song" else f"MC{counters[kind]}"
         else:
-            label = {"recap": "回顾", "transition": "过场", "mv": "MV"}[kind]
+            label = {"medley": "串烧", "recap": "回顾", "transition": "过场", "mv": "MV"}[kind]
         if kind == "song" and not str(section.get("title", "")).strip():
             raise ValueError("歌曲分段缺少歌名")
         timeline.append({**section, "type": kind, "label": label})
         cursor = end
     if cursor < scope_end:
         timeline.append({"type": "transition", "start": cursor, "end": scope_end, "label": "过场"})
+    mapping = edit_map(manifest) if apply_edits else None
+    if mapping:
+        timeline = map_timeline(timeline, mapping)
     if len(timeline) > 80:
         raise ValueError("时间线超过80段，无法保持标签可辨识")
     return timeline
@@ -345,8 +351,8 @@ def _duration_progress_events(sections: list[dict[str, Any]], bar: dict[str, Any
     return events
 
 
-def render_song_progress_ass(manifest: dict[str, Any]) -> str:
-    sections = timeline_sections(manifest)
+def render_song_progress_ass(manifest: dict[str, Any], *, apply_edits: bool = True) -> str:
+    sections = timeline_sections(manifest, apply_edits=apply_edits)
     presentation = manifest.get("presentation", {})
     bar = progress_bar_config(presentation.get("progress_bar", {}))
     top, bottom = bar["y"] - 8, bar["y"] + bar["height"] + 8
@@ -458,7 +464,7 @@ def _video_inputs(
     *,
     review: bool = False,
 ) -> tuple[dict[str, Any], Path, Path, Path]:
-    from merge_concert_subtitles import collect_absolute_events, render_ass
+    from merge_concert_subtitles import collect_absolute_events, output_subtitles, render_ass
 
     manifest, events, failures = collect_absolute_events(concert_dir, True)
     if failures:
@@ -469,6 +475,22 @@ def _video_inputs(
         if review
         else Path(manifest["source_media"]).resolve()
     )
+    if review and edit_map(manifest):
+        from common import file_sha256, read_json
+        receipt_path = concert_dir / "run" / "evidence" / "full-preview.json"
+        if not receipt_path.is_file():
+            raise ValueError("剪辑工程请先用build_review_clips.py --mode preview生成剪辑预览")
+        receipt = read_json(receipt_path)
+        contract = receipt.get("media_contract", {})
+        video = Path(receipt.get("video", ""))
+        if (contract.get("edit_map_sha256") != canonical_hash(edit_map(manifest))
+                or contract.get("source") != str(source)
+                or contract.get("size") != source.stat().st_size
+                or contract.get("mtime_ns") != source.stat().st_mtime_ns
+                or not video.is_file() or receipt.get("video_sha256") != file_sha256(video)):
+            raise ValueError("剪辑预览与本轮保留区间或源片不匹配，请生成新一轮预览")
+        source = video
+    events, positions = output_subtitles(manifest, events)
     caption_ass = concert_dir / "output" / f"{manifest['concert_id']}.ass"
     progress_ass = progress_ass_path(concert_dir, manifest)
     if not source.is_file():
@@ -479,6 +501,7 @@ def _video_inputs(
     if caption_text.replace("\r\n", "\n") != render_ass(
         events,
         manifest["concert_id"],
+        positions=positions,
     ):
         raise ValueError("正式字幕ASS与当前已批准事件不一致")
     failures = validate_song_progress_ass(concert_dir)
@@ -505,7 +528,7 @@ def render_final_video(
     from common import file_fingerprint, file_sha256, write_json
     from gpu_queue import run_queued
     from render_policy import (
-        default_destination, encoder_arguments, queue_directory,
+        default_destination, size_budget, queue_directory,
         select_encoder, verify_encoded_media,
     )
 
@@ -530,33 +553,59 @@ def render_final_video(
             raise ValueError("压制输入已变化，停止使用过期批准结果")
 
     chosen, probes = select_encoder(ffmpeg, concert_dir, encoder, crf, preset)
+    limit, video_args = size_budget(concert_dir, output_duration(manifest), chosen, crf, preset)
     print(f"视频编码器：{chosen}；输出：{destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = [
         str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
         "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", _subtitle_filter(caption_ass, progress_ass),
-        *encoder_arguments(chosen, crf, preset),
+        *video_args,
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(destination),
     ]
+    mapping = edit_map(manifest)
+    if mapping:
+        command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
+                   "-i", str(source), "-filter_complex",
+                   concat_filter(mapping) + ";[editv]" + _subtitle_filter(caption_ass, progress_ass) + "[captioned]",
+                   "-map", "[captioned]", "-map", "[edita]",
+                   *video_args,
+                   "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(destination)]
     receipt_path = concert_dir / "run" / "evidence" / "render-receipt.json"
     receipt = {
         **inputs, "output": str(destination), "encoder": chosen, "probes": probes,
-        "quality_value": crf, "command": command, "status": "running",
+        "quality_value": crf, "command": command, "status": "running", "max_output_bytes": limit,
+        "edit_map": mapping, "expected_duration_seconds": output_duration(manifest),
     }
     write_json(receipt_path, receipt)
+    encoding_clock: float | None = None
+
+    def begin_encoding() -> None:
+        nonlocal encoding_clock
+        ensure_current()
+        receipt["started_at"] = datetime.now(timezone.utc).isoformat()
+        encoding_clock = time.monotonic()
+
     try:
-        if chosen == "libx264":
-            ensure_current()
-            subprocess.run(command, check=True)
-        else:
-            code = run_queued(
-                concert_dir / "run" / "runtime", "final-video-render", command,
-                on_acquired=ensure_current, queue_dir_override=queue_directory(concert_dir),
-            )
-            if code:
-                raise subprocess.CalledProcessError(code, command)
-        media = verify_encoded_media(ffmpeg, destination, source=source)
+        try:
+            if chosen == "libx264":
+                begin_encoding()
+                subprocess.run(command, check=True)
+            else:
+                code = run_queued(
+                    concert_dir / "run" / "runtime", "final-video-render", command,
+                    on_acquired=begin_encoding, queue_dir_override=queue_directory(concert_dir),
+                )
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+        finally:
+            if encoding_clock is not None:
+                receipt.update(finished_at=datetime.now(timezone.utc).isoformat(),
+                               encoding_seconds=time.monotonic() - encoding_clock)
+        if limit and destination.stat().st_size > limit:
+            raise ValueError(f"成片超过配置的{limit}字节上限，不能交付；保留文件，降低码率另行压制")
+        verify_options = {"expected_duration": output_duration(manifest)} if mapping else {}
+        media = verify_encoded_media(ffmpeg, destination, source=source, **verify_options)
         ensure_current()
         receipt.update(status="completed", output_sha256=file_sha256(destination),
                        output_size=destination.stat().st_size,

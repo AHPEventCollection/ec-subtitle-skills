@@ -2,8 +2,8 @@
 
 只处理`{{section_dir}}`
 
-1. 读取`input.json`和`audio.flac`
-2. 听写日文并翻译为中文
+1. 读取`input.json`和`audio.flac`，用`draft_mc.py table`从分段转写生成切句表
+2. 在表中校对日文并翻译为中文，不要的行标`drop`写原因，再`draft_mc.py apply`
 3. 每条事件同时写入`source_text`和`translation`
 4. 中文显示在日文上方
 5. 专有名词和低置信内容写入`report.json.review_flags`

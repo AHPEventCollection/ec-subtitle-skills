@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 from assess_mc_complexity import assessment_hash, load_assessment
+from song_sofa import require_song_sofa
 from common import (
     SCHEMA_VERSION,
     VERSION,
@@ -24,6 +25,9 @@ REQUIRED_POINTS = {
     "mc": {
         "full_section",
         "continuous_av_playback",
+    },
+    "medley": {
+        "full_section",
     },
 }
 FULL_REVIEW_CODES = {
@@ -86,8 +90,11 @@ def record_review(
             raise ValueError("缺少MC复杂度评估，不能记录MC批准")
         if gate.get("mc_complexity_hash") != mc_complexity_hash:
             raise ValueError("MC复杂度评估在自动gate后发生变化，请重新运行validate_section")
+        if decision == "approve" and assessment.get("provisional") is True:
+            raise ValueError("MC复杂度仍是机器临时分级；人工回听后重新记录评估，再批准")
 
     if decision == "approve":
+        require_song_sofa(section_dir, package, load_events(section_dir / "events.json"), report)
         if "structure_timing" in report and package.get("section_type") == "song":
             from structure_review import applied_structure_is_current
             if not applied_structure_is_current(section_dir, package, load_events(section_dir / "events.json"), report):

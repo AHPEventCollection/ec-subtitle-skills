@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -152,26 +153,31 @@ def run_queued(
                 raise TimeoutError(f"GPU队列等待超时：{task_id}")
             time.sleep(max(0.1, poll_interval))
 
+        if on_acquired:
+            on_acquired()
+        started_at = datetime.now(timezone.utc).isoformat()
+        started_clock = time.monotonic()
         write_json(
             local_log_dir / f"{task_id}.running.json",
             {
                 **ticket_data,
-                "started_at": utc_now(),
+                "started_at": started_at,
                 "status": "running",
             },
         )
-        if on_acquired:
-            on_acquired()
-        result = subprocess.run(list(command), env=environment)
-        write_json(
-            local_log_dir / f"{task_id}.last.json",
-            {
-                **ticket_data,
-                "finished_at": utc_now(),
-                "status": "completed" if result.returncode == 0 else "failed",
-                "returncode": result.returncode,
-            },
-        )
+        record = {**ticket_data, "started_at": started_at}
+        try:
+            result = subprocess.run(list(command), env=environment)
+            record.update(status="completed" if result.returncode == 0 else "failed",
+                          returncode=result.returncode)
+        except Exception as error:
+            record.update(status="failed", error=str(error))
+            raise
+        finally:
+            record.update(finished_at=datetime.now(timezone.utc).isoformat(),
+                          execution_seconds=time.monotonic() - started_clock)
+            write_json(local_log_dir / f"{task_id}.last.json", record)
+            write_json(local_log_dir / "history" / ticket_name, record)
         return result.returncode
     finally:
         _unlink_with_retry(ticket_path)

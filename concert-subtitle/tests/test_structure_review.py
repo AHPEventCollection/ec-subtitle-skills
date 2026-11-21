@@ -13,6 +13,7 @@ from review_section import record_review  # noqa: E402
 from structure_review import prepare_section, propose_section, apply_section  # noqa: E402
 from structure_timing import FIELDS, write_tsv  # noqa: E402
 from test_skill import write_valid_song  # noqa: E402
+from sofa_fixture import seed_sofa  # noqa: E402
 from validate_section import validate_section  # noqa: E402
 
 
@@ -34,6 +35,7 @@ class ConcertStructureIntegrationTests(unittest.TestCase):
             package["input_hash"] = package_input_hash(package)
             write_json(section / "input.json", package)
             write_json(concert / "run" / "concert_manifest.json", manifest)
+            seed_sofa(section)
             write_tsv(section / "structure.tsv", [
                 dict(cycle="1", part="A", role="verse", first=1, last=1,
                      start=0, end=3.5, beats=4, complete="yes", evidence="fixture audio"),
@@ -72,6 +74,9 @@ class ConcertStructureIntegrationTests(unittest.TestCase):
             package["structure_review_required"] = True
             package["input_hash"] = package_input_hash(package)
             write_json(section / "input.json", package)
+            gate = validate_section(section)
+            self.assertEqual("failed", gate["automatic_result"])
+            seed_sofa(section)
             gate = validate_section(section)
             self.assertNotIn("complete_cycle_transfer_review_required", [f["code"] for f in gate["review_flags"]])
             self.assertFalse((section / "structure.tsv").exists())

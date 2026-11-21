@@ -58,6 +58,30 @@ def _copy_translation(
     return destination.name, file_sha256(destination)
 
 
+def _copy_medley_sources(
+    section: dict[str, Any],
+    section_dir: Path,
+    concert_dir: Path,
+) -> list[dict[str, Any]]:
+    """Each excerpted song keeps its own read-only lyric copy, numbered by source order."""
+    copied = []
+    for number, source in enumerate(section.get("medley_sources") or [], start=1):
+        entry: dict[str, Any] = {"title": source.get("title", ""), "artist": source.get("artist", "")}
+        for key, stem in (("lyrics_path", "lyrics"), ("translation_path", "translation")):
+            origin = resolve_stored_path(source.get(key), concert_dir)
+            name = None
+            if origin and origin.is_file():
+                target = section_dir / "medley" / f"{number:02d}.{stem}{origin.suffix.lower() or '.txt'}"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if origin.resolve() != target.resolve():
+                    shutil.copy2(origin, target)
+                name = target.relative_to(section_dir).as_posix()
+            entry[f"{stem}_file"] = name
+            entry[f"{stem}_hash"] = file_sha256(section_dir / name) if name else None
+        copied.append(entry)
+    return copied
+
+
 def _extract_audio(
     ffmpeg: Path,
     source_audio: Path,
@@ -174,6 +198,9 @@ def build_packages(
             ),
             "source_audio_fingerprint": file_fingerprint(source_audio),
         }
+        if section["type"] == "medley":
+            package_without_hash["medley_sources"] = _copy_medley_sources(
+                section, section_dir, concert_dir)
         input_hash = canonical_hash(package_without_hash)
         package = {**package_without_hash, "input_hash": input_hash}
         input_path = section_dir / "input.json"

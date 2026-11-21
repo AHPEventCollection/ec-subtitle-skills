@@ -37,22 +37,71 @@ def has_lrc_timestamps(value: str | None) -> bool:
     return bool(re.search(r"\[\d{2}:\d{2}(?:\.\d{1,3})?\]", value or ""))
 
 
+_SHORT_VERSION = re.compile(
+    r"(?:\btv\s*[- ]?(?:size|ver(?:sion)?|edit)\b|tv\s*(?:サイズ|版|尺)|"
+    r"テレビサイズ|ショート(?:ver|バージョン)?|\bshort\b|\bradio\s*edit\b|短版)",
+    re.IGNORECASE,
+)
+_INSTRUMENTAL = re.compile(
+    r"(?:\binstrumental\b|\boff\s*vocal\b|\bkaraoke\b|カラオケ)", re.IGNORECASE,
+)
+
+
+def identity_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", str(value)).casefold()
+    return "".join(char for char in value if char.isalnum())
+
+
+def title_queries(title: str, aliases: list[str] | None = None) -> list[str]:
+    """Shorten only at subtitle delimiters, never by arbitrary substring search."""
+    values = [unicodedata.normalize("NFKC", value).strip() for value in [title, *(aliases or [])]]
+    for value in list(values):
+        head = re.split(r"\s*[（(【\[～〜~]|\s+[-—–]\s+|(?<=\S)-(?=[^\d])", value, maxsplit=1)[0].strip()
+        if len(identity_text(head)) >= 3 and head != value:
+            values.append(head)
+    return list(dict.fromkeys(value for value in values if value))[:4]
+
+
+def title_matches(title: str, item_title: str, aliases: list[str] | None = None) -> bool:
+    wanted = {identity_text(value) for value in title_queries(title, aliases)} - {""}
+    offered = {identity_text(value) for value in title_queries(item_title)} - {""}
+    return bool(wanted & offered)
+
+
+def artist_matches(artist: str, item_artist: str, aliases: list[str] | None = None) -> bool:
+    wanted = {identity_text(value) for value in [artist, *(aliases or [])]} - {""}
+    # Provider artist arrays use |; do not accept substring matches such as Artist/Artist2.
+    offered = {identity_text(value) for value in item_artist.split("|")} - {""}
+    return bool(wanted & offered)
+
+
+def eligible_candidate(
+    title: str, artist: str, item_title: str, item_artist: str, *,
+    title_aliases: list[str] | None = None, artist_aliases: list[str] | None = None,
+    allow_short_version: bool = False,
+) -> bool:
+    if not title_matches(title, item_title, title_aliases) or not artist_matches(artist, item_artist, artist_aliases):
+        return False
+    normalized = unicodedata.normalize("NFKC", item_title)
+    return not _INSTRUMENTAL.search(normalized) and (
+        allow_short_version or not _SHORT_VERSION.search(normalized)
+    )
+
+
 def score_text_match(
     title: str,
     artist: str,
     item_title: str,
     item_artist: str,
 ) -> int:
-    title_l = title.casefold()
-    artist_l = artist.casefold()
-    item_title_l = item_title.casefold()
-    item_artist_l = item_artist.casefold()
+    title_l = identity_text(title)
+    item_title_l = identity_text(item_title)
     score = 0
     if title_l and title_l == item_title_l:
         score += 8
-    elif title_l and title_l in item_title_l:
+    elif title_matches(title, item_title):
         score += 4
-    if artist_l and artist_l in item_artist_l:
+    if artist_matches(artist, item_artist):
         score += 4
     return score
 
@@ -72,7 +121,11 @@ def choose_lrclib_hit(
     title: str,
     artist: str,
     hits: list[dict[str, Any]],
+    **identity: Any,
 ) -> dict[str, Any] | None:
+    hits = [item for item in hits if not item.get("instrumental") and eligible_candidate(
+        title, artist, item.get("trackName", ""), item.get("artistName", ""), **identity,
+    ) and choose_lyric_file(item.get("syncedLyrics"), item.get("plainLyrics"))]
     if not hits:
         return None
     return max(
@@ -164,9 +217,12 @@ def rank_netease_songs(
     title: str,
     artist: str,
     songs: list[dict[str, Any]],
+    **identity: Any,
 ) -> list[dict[str, Any]]:
     return sorted(
-        songs,
+        [song for song in songs if eligible_candidate(
+            title, artist, song.get("name", ""), netease_artists_text(song), **identity,
+        )],
         key=lambda song: (
             netease_song_score(title, artist, song),
             song.get("popularity") or song.get("score") or 0,
@@ -271,26 +327,40 @@ def fetch_one(
     out_dir: Path,
     *,
     cookie_file: Path | None = None,
+    title_aliases: list[str] | None = None,
+    artist_aliases: list[str] | None = None,
+    allow_short_version: bool = False,
 ) -> dict[str, Any]:
     query_log: list[dict[str, Any]] = []
+    identity = {"title_aliases": title_aliases, "artist_aliases": artist_aliases,
+                "allow_short_version": allow_short_version}
+    if not identity_text(artist):
+        return save_single_lyrics_file(
+            out_dir, title=title, artist=artist, source="none", synced=None, plain=None,
+            metadata={"query_log": [{"reason": "missing_work_artist", "needs_identity": True}]},
+        )
     cookie = read_netease_cookie(cookie_file)
     netease_fallback: tuple[dict[str, Any], dict[str, Any]] | None = None
-    try:
-        songs = netease_search(title, artist, cookie)
-        query_log.append(
-            {
-                "source": "netease_search",
-                "hits": len(songs),
-                "cookie": bool(cookie),
-            }
-        )
-        ranked = rank_netease_songs(title, artist, songs)
-        best_score = netease_song_score(title, artist, ranked[0]) if ranked else 0
+    visited: set[int] = set()
+    for query in title_queries(title, title_aliases):
+        try:
+            songs = netease_search(query, artist, cookie)
+            ranked = rank_netease_songs(title, artist, songs, **identity)
+            query_log.append({"source": "netease_search", "query": query,
+                              "artist": artist, "hits": len(songs), "eligible": len(ranked),
+                              "cookie": bool(cookie)})
+        except Exception as exc:
+            query_log.append({"source": "netease_search", "query": query, "error": str(exc)})
+            continue
         for song in ranked[:5]:
-            match_score = netease_song_score(title, artist, song)
-            if match_score < max(1, best_score - 2) or song.get("id") is None:
+            if song.get("id") is None or int(song["id"]) in visited:
                 continue
-            lyric_data = netease_lyrics(int(song["id"]), cookie)
+            visited.add(int(song["id"]))
+            try:
+                lyric_data = netease_lyrics(int(song["id"]), cookie)
+            except Exception as exc:
+                query_log.append({"source": "netease", "song_id": song["id"], "error": str(exc)})
+                continue
             synced = (lyric_data.get("lrc") or {}).get("lyric")
             translated = (lyric_data.get("tlyric") or {}).get("lyric")
             if synced and has_lrc_timestamps(synced):
@@ -338,15 +408,6 @@ def fetch_one(
                         "fallback": "no_synced_lrc",
                     }
                 )
-    except Exception as exc:
-        query_log.append(
-            {
-                "source": "netease",
-                "error": str(exc),
-                "cookie": bool(cookie),
-            }
-        )
-
     if netease_fallback is not None:
         song, lyric_data = netease_fallback
         synced = (lyric_data.get("lrc") or {}).get("lyric")
@@ -367,11 +428,13 @@ def fetch_one(
             },
         )
 
-    try:
-        hits = lrclib_search(title, artist)
-        query_log.append({"source": "lrclib", "hits": len(hits)})
-        hit = choose_lrclib_hit(title, artist, hits)
-        if hit:
+    for query in title_queries(title, title_aliases):
+        try:
+            hits = lrclib_search(query, artist)
+            query_log.append({"source": "lrclib", "query": query, "hits": len(hits)})
+            hit = choose_lrclib_hit(title, artist, hits, **identity)
+            if not hit:
+                continue
             return save_single_lyrics_file(
                 out_dir,
                 title=title,
@@ -393,8 +456,8 @@ def fetch_one(
                     "query_log": query_log,
                 },
             )
-    except Exception as exc:
-        query_log.append({"source": "lrclib", "error": str(exc)})
+        except Exception as exc:
+            query_log.append({"source": "lrclib", "query": query, "error": str(exc)})
 
     return save_single_lyrics_file(
         out_dir,
@@ -416,6 +479,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--title", required=True)
     parser.add_argument("--artist", default="")
+    parser.add_argument("--title-alias", action="append", default=[])
+    parser.add_argument("--artist-alias", action="append", default=[])
+    parser.add_argument("--allow-short-version", action="store_true")
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--netease-cookie-file", type=Path)
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -429,6 +495,9 @@ def main(argv: list[str] | None = None) -> int:
         args.artist,
         args.out_dir,
         cookie_file=args.netease_cookie_file,
+        title_aliases=args.title_alias,
+        artist_aliases=args.artist_alias,
+        allow_short_version=args.allow_short_version,
     )
     write_json(args.out_dir / f"{slugify(args.title)}.lookup.json", result)
     state = result["file_type"] if result["status"] == "found" else "missing"

@@ -10,8 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-VERSION = "0.19.1"
+VERSION = "0.23.0"
 SCHEMA_VERSION = "0.1.0"
+SECTION_TYPES = ("song", "mc", "medley")
+# Anything outside the sections must be named, not left as an unexplained hole
+GAP_DISPOSITIONS = ("approved_speech", "crowd_nonlexical", "credits", "music_only", "no_speech")
+# suggest_sections writes this into every boundary_source; checking a boundary replaces it
+CANDIDATE_BOUNDARY_MARK = "待音画核对"
 SOURCE_MAX_DISPLAY_UNITS = 56
 TRANSLATION_MAX_DISPLAY_UNITS = 44
 SOURCE_RENDER_MAX_DISPLAY_UNITS = 56
@@ -292,6 +297,9 @@ def manifest_section_contract(
         if section_index + 1 < len(sections)
         else None,
     }
+    # Added only when present so packages built before medleys existed keep their hash
+    if section.get("medley_sources") is not None:
+        contract["section"]["medley_sources"] = section["medley_sources"]
     if "review_media" in manifest:
         contract.update(
             {
@@ -472,11 +480,12 @@ def mc_has_disallowed_punctuation(value: str) -> bool:
     return normalize_mc_punctuation(value) != str(value)
 
 
-def load_lyrics(
+def load_lyric_rows(
     path: Path,
     initial_metadata: Iterable[str] | None = None,
-) -> list[str]:
-    lines: list[str] = []
+) -> list[tuple[str | None, str]]:
+    """Lyric lines with their first LRC timestamp, used only to pair bilingual files."""
+    rows: list[tuple[str | None, str]] = []
     metadata = {
         normalize_text(str(value)).casefold()
         for value in (initial_metadata or [])
@@ -486,16 +495,37 @@ def load_lyrics(
         line = raw_line.strip()
         if not line or _LRC_METADATA.match(line):
             continue
+        stamp = _LRC_TIMESTAMP.match(line)
         line = _LRC_TIMESTAMP.sub("", line).strip()
         if (
             line
             and not line.startswith("[")
             and not _LYRIC_METADATA_TEXT.match(line)
         ):
-            if not lines and normalize_text(line).casefold() in metadata:
+            if not rows and normalize_text(line).casefold() in metadata:
                 continue
-            lines.append(line)
-    return lines
+            rows.append((stamp.group(0).split("]")[0] + "]" if stamp else None, line))
+    return rows
+
+
+def load_lyrics(
+    path: Path,
+    initial_metadata: Iterable[str] | None = None,
+) -> list[str]:
+    return [line for _, line in load_lyric_rows(path, initial_metadata)]
+
+
+_ENGLISH_PUNCTUATION_ISSUE = re.compile(
+    "(?<=[A-Za-z])[‘’＇]|[‘’＇](?=[A-Za-z])"
+    "|[“”＂](?=[A-Za-z])|(?<=[A-Za-z!?.])[“”＂]"
+    "|[A-Za-z]\\s+['’＇]\\s+[A-Za-z]"
+    "|[A-Za-z]['’＇]\\s+(?:s|t|m|d|ll|re|ve)\\b"
+)
+
+
+def english_punctuation_issue(text: str) -> bool:
+    """Curly or full-width marks inside English, or a contraction split by a stray space."""
+    return bool(_ENGLISH_PUNCTUATION_ISSUE.search(str(text)))
 
 
 def event_display_text(event: dict[str, Any]) -> str:

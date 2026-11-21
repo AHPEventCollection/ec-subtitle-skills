@@ -10,10 +10,9 @@ from common import (
     console_version,
     load_manifest,
     manifest_path,
-    read_json,
-    section_directory,
 )
 from concert_preflight import run_preflight
+from concert_status import collect_status, render_status
 from index_concert import create_manifest
 
 
@@ -55,32 +54,11 @@ def prepare(args: argparse.Namespace) -> int:
 
 
 def status(args: argparse.Namespace) -> int:
-    manifest = load_manifest(args.concert_dir)
-    rows = []
-    for section in manifest["sections"]:
-        status_path = section_directory(args.concert_dir, section["id"]) / "status.json"
-        section_status = read_json(status_path) if status_path.is_file() else {}
-        rows.append(
-            {
-                "id": section["id"],
-                "type": section["type"],
-                "title": section.get("title", ""),
-                "status": section_status.get("status", "missing"),
-                "reason": section_status.get("reason", ""),
-            }
-        )
+    state = collect_status(args.concert_dir, load_manifest(args.concert_dir))
     if args.json:
-        print(json.dumps({"concert_id": manifest["concert_id"], "sections": rows}, ensure_ascii=False, indent=2))
+        print(json.dumps(state, ensure_ascii=False, indent=2))
     else:
-        for row in rows:
-            print(
-                f"{row['id']}\t{row['type']}\t{row['status']}\t"
-                f"{row['title']}\t{row['reason']}"
-            )
-        counts = {}
-        for row in rows:
-            counts[row["status"]] = counts.get(row["status"], 0) + 1
-        print("summary=" + ",".join(f"{key}:{value}" for key, value in sorted(counts.items())))
+        print(render_status(state))
     return 0
 
 

@@ -16,6 +16,10 @@ from structure_timing import write_srt
 
 
 class PreparationPreviewTests(unittest.TestCase):
+    def setUp(self):
+        # These unit fixtures deliberately contain placeholder media bytes.
+        self.enterContext(patch("build_review_clips.waveform", return_value={}))
+
     def test_explicit_notes_never_reach_ass_or_srt_but_real_lyrics_survive(self):
         event = {"start": 1, "end": 2, "source_text": "大阪", "translation": "大阪"}
         for marker in ("［後半要確認］", "【前半句待确认】", "[待核对]", "TODO"):
@@ -69,7 +73,9 @@ class PreparationPreviewTests(unittest.TestCase):
                 kwargs["output_path"].write_bytes(b"preview")
             with patch("build_review_clips.load_manifest", return_value=manifest), patch(
                 "build_review_clips.resolve_binary", return_value=Path("ffmpeg")
-            ), patch("build_review_clips.render_review_video", side_effect=render) as encode:
+            ), patch("build_review_clips.render_review_video", side_effect=render) as encode, patch(
+                "build_review_clips.verify_delivery_section"
+            ):
                 subtitle = build_source_preview(root, lightweight_video=True)
                 video = subtitle.with_suffix(".mp4")
                 self.assertTrue(video.is_file())

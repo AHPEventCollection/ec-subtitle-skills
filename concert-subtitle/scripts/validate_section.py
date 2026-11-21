@@ -11,6 +11,7 @@ from assess_mc_complexity import (
     validate_assessment,
 )
 from singing_attribution import validate_singing_events
+from song_sofa import check_song_sofa
 from common import (
     SCHEMA_VERSION,
     SOURCE_MAX_DISPLAY_UNITS,
@@ -39,6 +40,7 @@ from common import (
 EPSILON = 0.001
 MIN_EVENT_DURATION_SECONDS = 0.2
 SHORT_EVENT_REVIEW_SECONDS = 0.35
+LONG_LYRIC_REVIEW_SECONDS = 8.0
 
 
 def _number(report: dict[str, Any], key: str, default: float = 0.0) -> float:
@@ -59,6 +61,9 @@ def _validate_lyric_event_sequence(
     cursor = 1
     mismatches = []
     invalid_spans = []
+    covered: set[int] = set()
+    for start, end in omitted_spans or []:
+        covered.update(range(start, end + 1))
     omissions_by_start = {
         start: end for start, end in (omitted_spans or [])
     }
@@ -80,6 +85,10 @@ def _validate_lyric_event_sequence(
             and all(isinstance(value, int) for value in raw_span)
         ):
             start_line, end_line = raw_span
+            # Count an explicit span even when it is out of sequence, so the report can
+            # name exactly which known lines no event carries
+            if 1 <= start_line <= end_line <= len(lyric_lines):
+                covered.update(range(start_line, end_line + 1))
         else:
             invalid_spans.append(event_index)
             continue
@@ -96,6 +105,7 @@ def _validate_lyric_event_sequence(
         )
         if normalize_text(expected) != normalize_text(actual):
             mismatches.append(event_index)
+        covered.update(range(start_line, end_line + 1))
         cursor = skip_omissions(end_line + 1)
 
     if invalid_spans:
@@ -113,6 +123,12 @@ def _validate_lyric_event_sequence(
                 "lyrics_count": len(lyric_lines),
                 "covered_lyrics_count": cursor - 1,
                 "lyric_event_count": len(lyric_events),
+                # A line with doubtful timing still needs an event; dropping it is not a fix
+                "uncovered_lines": [
+                    {"line": number, "text": lyric_lines[number - 1]}
+                    for number in range(1, len(lyric_lines) + 1)
+                    if number not in covered
+                ][:60],
             }
         )
     if mismatches:
@@ -191,7 +207,52 @@ def _manual_lyric_deviations(
     return ordered, hard_failures, review_flags
 
 
-def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
+def _validate_medley_events(
+    section_dir: Path,
+    package: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Excerpts need not be complete or ordered, but every sung line must be a known lyric."""
+    failures: list[dict[str, Any]] = []
+    sources = package.get("medley_sources") or []
+    lines_by_source: dict[int, list[str]] = {}
+    for number, source in enumerate(sources, start=1):
+        name = source.get("lyrics_file")
+        path = section_dir / name if name else None
+        if not path or not path.is_file():
+            failures.append({"code": "missing_known_lyrics", "medley_source": number,
+                             "title": source.get("title", "")})
+            continue
+        if source.get("lyrics_hash") and file_sha256(path) != source["lyrics_hash"]:
+            failures.append({"code": "lyrics_file_changed_after_package",
+                             "medley_source": number})
+        lines_by_source[number] = load_lyrics(
+            path, initial_metadata=[source.get("title", ""), source.get("artist", "")])
+    for index, event in enumerate(events):
+        if event.get("role", "lyric") != "lyric":
+            continue
+        number, span = event.get("medley_source"), event.get("lyric_line_span")
+        lines = lines_by_source.get(number) if type(number) is int else None
+        if lines is None:
+            if type(number) is not int or not 1 <= number <= len(sources):
+                failures.append({"code": "medley_source_missing", "event_index": index})
+            continue
+        if not (
+            isinstance(span, list) and len(span) == 2
+            and all(type(value) is int for value in span)
+            and 1 <= span[0] <= span[1] <= len(lines)
+        ):
+            failures.append({"code": "invalid_lyric_line_span", "event_index": index})
+            continue
+        expected = "".join(lines[span[0] - 1:span[1]])
+        actual = str(event.get("canonical_source_text") or event_source_text(event))
+        if normalize_text(expected) != normalize_text(actual):
+            failures.append({"code": "lyrics_text_or_order_changed", "event_index": index,
+                             "medley_source": number})
+    return failures
+
+
+def validate_section(section_dir: Path, update: bool = True, *, persist: bool = True) -> dict[str, Any]:
     section_dir = section_dir.resolve()
     input_path = section_dir / "input.json"
     events_path = section_dir / "events.json"
@@ -205,6 +266,7 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
     report_path = section_dir / "report.json"
     report = read_json(report_path) if report_path.is_file() else {}
     hard_failures: list[dict[str, Any]] = []
+    hard_failures.extend(check_song_sofa(section_dir, package, events, report))
     review_flags: list[dict[str, Any]] = []
     for flag in report.get("review_flags", []):
         if isinstance(flag, dict) and flag.get("code"):
@@ -237,6 +299,9 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
         else:
             mc_complexity_hash = assessment_hash(mc_complexity)
             hard_failures.extend(validate_assessment(mc_complexity, package))
+            if mc_complexity.get("provisional") is True:
+                # Machine-only grading lets drafting continue; a person must still listen
+                review_flags.append({"code": "mc_complexity_human_confirmation_pending"})
             if mc_complexity.get("manual_conform_required") is True:
                 review_flags.append(
                     {
@@ -372,7 +437,7 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
                 }
             )
         if role == "lyric_adlib":
-            if package["section_type"] != "song":
+            if package["section_type"] not in {"song", "medley"}:
                 hard_failures.append(
                     {
                         "code": "lyric_adlib_outside_song",
@@ -420,7 +485,7 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
                         "translation_units": translation_units,
                     }
                 )
-            if package["section_type"] == "song":
+            if package["section_type"] in {"song", "medley"}:
                 evidence = set(event.get("evidence") or [])
                 if not any(
                     item.startswith("asr_") or item.startswith("word_timing")
@@ -441,10 +506,32 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
         previous_start = start
         previous_end = end
 
+    # Later checks do arithmetic on event times, so they wait until every time is usable
+    times_usable = not any(
+        failure["code"] in {"invalid_time", "non_finite_time"} for failure in hard_failures
+    )
+    if package["section_type"] == "medley":
+        hard_failures.extend(_validate_medley_events(section_dir, package, events))
+        review_flags.append({"code": "medley_excerpt_review_required"})
     if package["section_type"] == "song":
         lyric_events = [
             event for event in events if event.get("role", "lyric") == "lyric"
         ]
+        long_lines = [
+            index
+            for index, event in enumerate(lyric_events)
+            if times_usable
+            and float(event["end"]) - float(event["start"]) > LONG_LYRIC_REVIEW_SECONDS
+        ]
+        if long_lines:
+            review_flags.append(
+                {
+                    "code": "long_lyric_event_review_required",
+                    "event_indexes": long_lines[:40],
+                    "count": len(long_lines),
+                    "threshold_seconds": LONG_LYRIC_REVIEW_SECONDS,
+                }
+            )
         for index, event in enumerate(lyric_events):
             canonical = event.get("canonical_source_text")
             if canonical is not None and normalize_text(str(canonical)) != normalize_text(
@@ -530,7 +617,9 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
             hard_failures.append({"code": "missing_known_lyrics"})
 
         first_vocal_start = report.get("first_vocal_start")
-        if lyric_events and first_vocal_start is not None:
+        if not times_usable:
+            pass
+        elif lyric_events and first_vocal_start is not None:
             first_vocal = float(first_vocal_start)
             if not math.isfinite(first_vocal):
                 hard_failures.append({"code": "non_finite_first_vocal_start"})
@@ -548,7 +637,7 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
         elif lyric_events:
             review_flags.append({"code": "missing_first_vocal_start"})
 
-        for gap in report.get("instrumental_gaps", []):
+        for gap in report.get("instrumental_gaps", []) if times_usable else []:
             if float(gap.get("confidence", 1.0)) < 0.75:
                 continue
             gap_start = float(gap["start"])
@@ -635,6 +724,9 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
         if not applied_structure_is_current(section_dir, package, events, report):
             review_flags.append({"code": "complete_cycle_transfer_review_required"})
 
+    if package.get("section_type") == "mc" and len(events) == 1:
+        review_flags.append({"code": "single_mc_check_song_ownership",
+                             "detail": "独立广播可保留；与歌曲有关的报曲、致谢、喊话应归入对应歌曲的speech"})
     automatic_result = "failed" if hard_failures else "passed"
     result_hash = canonical_hash({"events": events, "report": report})
     gate_report = {
@@ -650,8 +742,9 @@ def validate_section(section_dir: Path, update: bool = True) -> dict[str, Any]:
         "hard_failures": hard_failures,
         "review_flags": review_flags,
     }
-    write_json(section_dir / "gate_report.json", gate_report)
-    if update:
+    if persist:
+        write_json(section_dir / "gate_report.json", gate_report)
+    if update and persist:
         if hard_failures:
             update_status(
                 section_dir,

@@ -18,7 +18,7 @@
 - `report.json`
 - `section.ass`
 - `section.srt`
-- 当前分段`evidence`
+- 当前分段`evidence`，包括`song-draft.tsv`、`mc-draft.tsv`、`sofa-plan/`和`sofa/<run>/`
 
 当前分段`evidence`可包含`lyric_boundary_proposals.json`，但建议文件不得替代
 `events.json`，也不得声明已应用或自行批准
@@ -46,7 +46,7 @@ MC分段`evidence`必须包含审核阶段记录的`mc_complexity_assessment.jso
 
 ## 区间识别输出
 
-读取歌单、预检后的`concert.flac`和必要的画面证据，输出`sections.json`
+读取歌单、预检后的`concert.flac`和必要的画面证据，输出`sections.json`。`suggest_sections.py`生成的`sections.candidates.json`字段相同，另带`evidence`说明锚点和起止依据，并以`candidate_only: true`标明尚未核对，`index_concert.py`拒绝直接读取。核对后另存为区间文件：去掉`candidate_only`，把每段`boundary_source`中的“待音画核对”改写为实际核对依据，`evidence`可保留
 
 每段必须包含：
 
@@ -60,7 +60,24 @@ MC分段`evidence`必须包含审核阶段记录的`mc_complexity_assessment.jso
 
 允许使用源视频判断画面章节和转场，但ASR、声学匹配和音频定位只能消费独立音频
 
+`type`为`song`、`mc`或`medley`。置信度按每段的实际证据分别填写，不给所有段统一填同一个值
+
 区间识别阶段不生成正式字幕，也不得把低置信区间伪装成已确认区间
+
+区间以外的时间写入同级`gaps`数组，每项`{"start":0,"end":220,"disposition":"music_only","note":"开场影像"}`。`disposition`取`approved_speech`、`crowd_nonlexical`、`credits`、`music_only`、`no_speech`，尚未弄清时用`undeclared`；Manifest把它们记为`timeline_gaps`，覆盖审计直接采用已写明的项
+
+### 串烧
+
+DJ串烧、组曲等由多首歌片段组成的区间用`type: "medley"`，并在`medley_sources`按出现顺序列出每首歌：
+
+```json
+{"id": "medley_01", "type": "medley", "title": "DJ串烧", "start": 3280.4, "end": 3630.2,
+ "boundary_confidence": 0.7,
+ "medley_sources": [{"title": "Sacred world", "artist": "RAISE A SUILEN"},
+                    {"title": "EXIST", "artist": "RAISE A SUILEN", "lyrics_path": "input/known-lyrics/EXIST.lrc"}]}
+```
+
+缺`lyrics_path`的曲目按歌曲同样的规则自动查词。工作包把每首歌的原词和译文复制到`medley/NN.lyrics.*`。事件中的歌词须写`medley_source`（从1起的曲目序号）和`lyric_line_span`，正文逐字等于该曲对应行；片段可以不完整、不按原曲顺序，也可以重复。串烧里唱出的歌词与普通歌曲同样必须由SOFA定时：`song_sofa.py batch`包含串烧，回执绑定每首来源曲的歌词副本，未核验时门禁失败、不能批准。只有演奏或只有说话、没有任何唱词事件的串烧不需要SOFA。审核按完整分段进行
 
 这是交给`index_concert.py --sections`的内部文件，用户不需要编写。示例结构如下，实际值必须来自当前素材的识别结果
 
@@ -105,6 +122,10 @@ python scripts/run_section.py `
 参数支持`{section_dir}`、`{audio}`、`{input}`、`{events}`和`{report}`占位符。必须选用已经完成运行时预检的处理命令，不能把示例占位符当作可运行工具，也不能把调度器当作完成整场字幕的命令
 
 ## 歌曲字幕输出
+
+歌曲必须同时提供[SOFA真实执行证据](song-sofa.md)，`report.json.sofa_alignment`绑定执行器生成的回执路径及SHA256。下方事件结构只是字段示例，不代表只有ASR证据即可导出
+
+`draft_song.py apply`生成的初始事件为每行已知歌词一条，`start`和`end`为`null`，`lyric_line_span`指向该行；时间由`song_sofa.py adopt`填入。没有时间的事件在门禁中是`invalid_time`，草稿导出会把它们列为“无有效时间”而不是丢掉
 
 `events.json`：
 
@@ -183,7 +204,7 @@ MC字幕交付前必须确保每条日文不超过56显示单位、中文不超�
 - 画外音或人群插话
 
 字幕初稿不能以事件数、长句数量或零重叠声明断句质量已经改善。复杂度分级在
-回听音频后记录。高风险MC不执行正式自动重排，初稿只作为听写草稿
+初稿后先记临时结果，回听音频后记正式结果。高风险MC不执行正式自动重排，初稿只作为听写草稿
 
 ## MC复杂度评估
 
@@ -198,8 +219,7 @@ MC字幕交付前必须确保每条日文不超过56显示单位、中文不超�
 - `manual_conform_required`
 - `automatic_reflow_policy`
 
-评估证据必须包含`audio_review`或`continuous_av_review`。静态画面与ASR词时间
-只能作为辅助，不能单独完成分级
+评估证据包含`audio_review`或`continuous_av_review`时为正式评估。只有静态画面或ASR词时间时，评估带`provisional: true`和`machine_indicators`（事件数、每分钟事件数、短句比例、无间隙衔接比例、中位间隔），门禁照常运行并给出`mc_complexity_human_confirmation_pending`，但不能批准。声称临时却带回听证据的评估是硬失败
 
 ## 审核记录
 

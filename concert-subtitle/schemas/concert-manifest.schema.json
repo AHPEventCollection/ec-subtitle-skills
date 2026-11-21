@@ -12,33 +12,94 @@
     "sections"
   ],
   "properties": {
-    "schema_version": {"const": "0.1.0"},
-    "concert_id": {"type": "string", "minLength": 1, "maxLength": 128},
-    "source_media": {"type": "string", "minLength": 1},
-    "source_fingerprint": {"type": ["object", "null"]},
-    "review_media": {"type": "string", "minLength": 1},
-    "review_media_kind": {"enum": ["source", "transcoded_preview"]},
-    "review_media_fingerprint": {"type": ["object", "null"]},
-    "audio_path": {"type": "string", "minLength": 1},
-    "setlist_path": {"type": ["string", "null"]},
-    "duration_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "concert_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_media": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_fingerprint": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "review_media": {
+      "type": "string",
+      "minLength": 1
+    },
+    "review_media_kind": {
+      "enum": [
+        "source",
+        "transcoded_preview"
+      ]
+    },
+    "review_media_fingerprint": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "audio_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "setlist_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "duration_seconds": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
     "coverage_policy": {
-      "enum": ["full_timeline_asr", "legacy_section_only"]
+      "enum": [
+        "full_timeline_asr",
+        "legacy_section_only"
+      ]
     },
     "presentation": {
       "type": "object",
       "properties": {
-        "source_song_titles": {"type": "boolean"},
+        "source_song_titles": {
+          "type": "boolean"
+        },
         "section_kinds": {
           "type": "object",
-          "additionalProperties": {"enum": ["song", "mc", "recap", "transition", "mv"]}
+          "additionalProperties": {
+            "enum": [
+              "song",
+              "mc",
+              "medley",
+              "recap",
+              "transition",
+              "mv"
+            ]
+          }
         },
         "timeline_range": {
           "type": "object",
-          "required": ["start", "end"],
+          "required": [
+            "start",
+            "end"
+          ],
           "properties": {
-            "start": {"type": "number", "minimum": 0},
-            "end": {"type": "number", "exclusiveMinimum": 0}
+            "start": {
+              "type": "number",
+              "minimum": 0
+            },
+            "end": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
           },
           "additionalProperties": false
         },
@@ -46,12 +107,30 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["type", "start", "end"],
+            "required": [
+              "type",
+              "start",
+              "end"
+            ],
             "properties": {
-              "type": {"enum": ["recap", "transition", "mv"]},
-              "start": {"type": "number", "minimum": 0},
-              "end": {"type": "number", "exclusiveMinimum": 0},
-              "title": {"type": "string"}
+              "type": {
+                "enum": [
+                  "recap",
+                  "transition",
+                  "mv"
+                ]
+              },
+              "start": {
+                "type": "number",
+                "minimum": 0
+              },
+              "end": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "title": {
+                "type": "string"
+              }
             },
             "additionalProperties": false
           }
@@ -59,15 +138,57 @@
         "progress_bar": {
           "type": "object",
           "properties": {
-            "x": {"type": "integer", "minimum": 0, "maximum": 1919},
-            "y": {"type": "integer", "minimum": 8, "maximum": 1071},
-            "width": {"type": "integer", "minimum": 1, "maximum": 1920},
-            "height": {"type": "integer", "minimum": 1, "maximum": 1064, "default": 18},
-            "layout": {"enum": ["duration", "label_fit"], "default": "duration"},
-            "mc_weight": {"type": "number", "exclusiveMinimum": 0, "default": 3},
-            "mc_max_song_ratio": {"type": ["number", "null"], "exclusiveMinimum": 0, "default": 1.2},
-            "mc_label_always": {"type": "boolean", "default": true},
-            "unplayed_alpha": {"type": "integer", "minimum": 0, "maximum": 255, "default": 102}
+            "x": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1919
+            },
+            "y": {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 1071
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1920
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1064,
+              "default": 18
+            },
+            "layout": {
+              "enum": [
+                "duration",
+                "label_fit"
+              ],
+              "default": "duration"
+            },
+            "mc_weight": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 3
+            },
+            "mc_max_song_ratio": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "default": 1.2
+            },
+            "mc_label_always": {
+              "type": "boolean",
+              "default": true
+            },
+            "unplayed_alpha": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255,
+              "default": 102
+            }
           },
           "additionalProperties": false
         }
@@ -77,7 +198,63 @@
     "sections": {
       "type": "array",
       "minItems": 1,
-      "items": {"$ref": "#/$defs/section"}
+      "items": {
+        "$ref": "#/$defs/section"
+      }
+    },
+    "timeline_gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "disposition"
+        ],
+        "properties": {
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number"
+          },
+          "duration": {
+            "type": "number"
+          },
+          "disposition": {
+            "enum": [
+              "approved_speech",
+              "crowd_nonlexical",
+              "credits",
+              "music_only",
+              "no_speech",
+              "undeclared"
+            ]
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "index_warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "enum": [
+              "unverified_candidate_boundaries",
+              "uniform_boundary_confidence",
+              "whole_second_boundaries"
+            ]
+          }
+        }
+      }
     }
   },
   "additionalProperties": true,
@@ -91,47 +268,146 @@
         "start",
         "end",
         "context_start",
-        "context_end",
-        "status"
+        "context_end"
       ],
       "properties": {
-        "id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
-        "order": {"type": "integer", "minimum": 1},
-        "type": {"enum": ["song", "mc"]},
-        "title": {"type": "string"},
-        "source_song_title": {"type": "boolean"},
-        "start": {"type": "number", "minimum": 0},
-        "end": {"type": "number", "exclusiveMinimum": 0},
-        "context_start": {"type": "number", "minimum": 0},
-        "context_end": {"type": "number", "exclusiveMinimum": 0},
-        "boundary_source": {"type": "string"},
-        "boundary_confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "lyrics_path": {"type": ["string", "null"]},
-        "lyrics_source": {"type": ["string", "null"]},
-        "lyrics_status": {
-          "type": ["string", "null"],
-          "enum": ["provided", "found", "not_found", null]
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]+$"
         },
-        "lyrics_lookup": {"type": ["object", "null"]},
-        "translation_path": {"type": ["string", "null"]},
-        "translation_source": {"type": ["string", "null"]},
-        "translation_status": {
-          "type": ["string", "null"],
-          "enum": ["provided", "found", "not_found", null]
+        "order": {
+          "type": "integer",
+          "minimum": 1
         },
-        "gpu_required": {"type": "boolean"},
-        "review_priority": {"enum": ["normal", "high"]},
-        "status": {
+        "type": {
           "enum": [
-            "planned",
-            "prepared",
-            "queued",
-            "running",
-            "needs_review",
-            "approved",
-            "failed",
-            "stale"
+            "song",
+            "mc",
+            "medley"
           ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "source_song_title": {
+          "type": "boolean"
+        },
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "context_start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "context_end": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "boundary_source": {
+          "type": "string"
+        },
+        "boundary_confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "lyrics_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lyrics_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lyrics_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "provided",
+            "found",
+            "not_found",
+            null
+          ]
+        },
+        "lyrics_lookup": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "translation_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "translation_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "translation_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "provided",
+            "found",
+            "not_found",
+            null
+          ]
+        },
+        "gpu_required": {
+          "type": "boolean"
+        },
+        "review_priority": {
+          "enum": [
+            "normal",
+            "high"
+          ]
+        },
+        "medley_sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "title"
+            ],
+            "properties": {
+              "title": {
+                "type": "string",
+                "minLength": 1
+              },
+              "artist": {
+                "type": "string"
+              },
+              "lyrics_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "translation_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
         }
       },
       "additionalProperties": true

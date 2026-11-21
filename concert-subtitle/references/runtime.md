@@ -3,7 +3,7 @@
 ## 固定顺序
 
 1. 先读取当前项目的`AGENTS.md`和`.subtitle-runtime.json`
-2. 预检与抽音频运行`doctor --task prepare`，歌曲或MC本地识别运行`doctor --task song`或`doctor --task mc`
+2. 预检与抽音频运行`doctor --task prepare`，歌曲或MC本地识别运行`doctor --task song`或`doctor --task mc`；歌曲SOFA入口内置`song-sofa`预检，检查独立separator与sofa Profile，并将CUDA探测及推理接入共享单槽队列
 3. 已存在可用运行时就直接复用，不下载、不创建单场工作区虚拟环境
 4. 只有项目绑定、环境变量和显式路径均缺失或失效时才运行`plan`，随后使用Everything核对本机是否已有同名模型、Python环境和ffmpeg
 5. 仍有缺项时，把缺少内容、预计新增空间、来源和候选安装目录一次性告诉用户并等待确认

@@ -76,19 +76,25 @@ class RenderPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(ValueError, "output_root"):
             default_destination(Path(temporary), Path(temporary) / "source.mkv", "sample")
 
-    def test_explicit_output_is_allowed_but_never_overwrites_source_or_existing_file(self):
+    def test_explicit_output_still_needs_another_disk_and_never_overwrites(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source.mp4"
             source.write_bytes(b"source")
             output = root / "explicit.mp4"
-            with patch("render_policy.physical_disks") as disks:
+            with patch("render_policy.physical_disks", side_effect=[{3}, {2}]):
                 self.assertEqual(output, default_destination(root, source, "sample", output))
-                disks.assert_not_called()
-            with self.assertRaises(ValueError):
+            with patch("render_policy.physical_disks", side_effect=[{3}, {3}]), \
+                    self.assertRaisesRegex(ValueError, "同一物理"):
+                default_destination(root, source, "sample", output)
+            with patch("render_policy.physical_disks", side_effect=ValueError("无法确认")), \
+                    self.assertRaises(ValueError):
+                default_destination(root, source, "sample", output)
+            with patch("render_policy.physical_disks", return_value={3}), self.assertRaises(ValueError):
                 default_destination(root, source, "sample", source)
             output.write_bytes(b"previous")
-            with self.assertRaises(FileExistsError):
+            with patch("render_policy.physical_disks", side_effect=[{3}, {2}]), \
+                    self.assertRaises(FileExistsError):
                 default_destination(root, source, "sample", output)
             self.assertEqual(b"previous", output.read_bytes())
 

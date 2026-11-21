@@ -12,7 +12,7 @@ from common import (
     utc_now,
     write_json,
 )
-from merge_concert_subtitles import collect_absolute_events, render_ass
+from merge_concert_subtitles import collect_absolute_events, output_subtitles, render_ass
 from song_progress import validate_song_progress_ass
 
 
@@ -39,6 +39,7 @@ def validate_concert(concert_dir: Path) -> dict:
                         ),
                     }
                 )
+    events, positions = output_subtitles(manifest, events)
     output_dir = concert_dir / "output"
     base_name = manifest["concert_id"]
     required_outputs = {
@@ -138,6 +139,7 @@ def validate_concert(concert_dir: Path) -> dict:
         if ass_text.replace("\r\n", "\n") != render_ass(
             events,
             manifest["concert_id"],
+            positions=positions,
         ):
             failures.append({"code": "ass_content_mismatch"})
 

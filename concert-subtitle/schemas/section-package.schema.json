@@ -18,20 +18,62 @@
     "input_hash"
   ],
   "properties": {
-    "schema_version": {"const": "0.1.0"},
-    "section_id": {"type": "string"},
-    "section_type": {"enum": ["song", "mc"]},
-    "section_start": {"type": "number"},
-    "section_end": {"type": "number"},
-    "context_start": {"type": "number"},
-    "context_end": {"type": "number"},
-    "timeline_origin": {"type": "number"},
-    "audio_context_origin": {"type": "number"},
-    "audio_path": {"type": "string"},
-    "gpu_required": {"type": "boolean"},
-    "manifest_section_hash": {"type": "string", "minLength": 64, "maxLength": 64},
-    "lyrics_file": {"type": ["string", "null"]},
-    "input_hash": {"type": "string", "minLength": 64, "maxLength": 64}
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "section_id": {
+      "type": "string"
+    },
+    "section_type": {
+      "enum": [
+        "song",
+        "mc",
+        "medley"
+      ]
+    },
+    "section_start": {
+      "type": "number"
+    },
+    "section_end": {
+      "type": "number"
+    },
+    "context_start": {
+      "type": "number"
+    },
+    "context_end": {
+      "type": "number"
+    },
+    "timeline_origin": {
+      "type": "number"
+    },
+    "audio_context_origin": {
+      "type": "number"
+    },
+    "audio_path": {
+      "type": "string"
+    },
+    "gpu_required": {
+      "type": "boolean"
+    },
+    "manifest_section_hash": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "lyrics_file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "input_hash": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "medley_sources": {
+      "type": "array"
+    }
   },
   "additionalProperties": true
 }

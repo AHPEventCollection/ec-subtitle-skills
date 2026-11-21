@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from song_sofa import require_song_sofa
 
 from common import (
     archive_section_results, canonical_hash, load_events, load_manifest, package_input_hash,
@@ -43,6 +44,7 @@ def context(concert_dir: Path, section_id: str) -> dict:
 def prepare_section(concert_dir: Path, section_id: str, *, cycle: str | None = None,
                     ffmpeg_value: str | None = None, render_video: bool = True) -> dict:
     ctx = context(concert_dir, section_id)
+    require_song_sofa(ctx["directory"], ctx["package"], ctx["events"])
     report_path = ctx["directory"] / "report.json"
     report = read_json(report_path) if report_path.exists() else {}
     applied = applied_structure_is_current(ctx["directory"], ctx["package"], ctx["events"], report)
@@ -61,10 +63,11 @@ def prepare_section(concert_dir: Path, section_id: str, *, cycle: str | None = N
         selected = choose_cycle(rows, values["cycle"])
         expected = normalized_events(ctx["events"])[selected[0]["first"]-1:selected[-1]["last"]]
         visible = read_srt_against(result["reference"], expected)
-    from build_review_clips import render_review_video
+    from build_review_clips import readback_ass, render_review_video
     from merge_concert_subtitles import render_ass
     ass = ctx["output"] / "reference.ass"
     ass.write_text(render_ass(visible, section_id), encoding="utf-8-sig")
+    readback_ass(ass, render_ass(visible, section_id))
     video = ctx["output"] / "reference.mp4"
     if render_video:
         render_review_video(source=resolve_review_media(ctx["manifest"], concert_dir), output_path=video,
@@ -79,6 +82,7 @@ def prepare_section(concert_dir: Path, section_id: str, *, cycle: str | None = N
 def propose_section(concert_dir: Path, section_id: str, *, ffmpeg_value: str | None = None,
                     write: bool = True) -> tuple[list[dict], list[dict]]:
     ctx = context(concert_dir, section_id)
+    require_song_sofa(ctx["directory"], ctx["package"], ctx["events"])
     audio = resolve_stored_path(ctx["package"]["audio_path"], ctx["directory"])
     offset = ctx["section"]["start"] - ctx["package"].get("audio_context_origin", ctx["section"]["start"])
     onsets = audio_onsets(audio, resolve_binary("ffmpeg", ffmpeg_value), offset)

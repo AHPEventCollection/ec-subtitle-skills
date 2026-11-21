@@ -17,10 +17,97 @@ sys.path.insert(0, str(SCRIPTS))
 from common import read_json
 from build_work_packages import build_packages
 from index_concert import create_manifest
-from lyrics_source import fetch_one
+from lyrics_source import choose_lrclib_hit, fetch_one, rank_netease_songs, title_queries
 
 
 class LyricsSourceTests(unittest.TestCase):
+    def test_wrong_artist_cannot_outrank_correct_artist_subtitle(self):
+        songs = [
+            {"id": 1, "name": "Song", "artists": [{"name": "Other Artist"}], "popularity": 100},
+            {"id": 2, "name": "Song - Theme -", "artists": [{"name": "Artist"}], "popularity": 1},
+            {"id": 3, "name": "Songbird", "artists": [{"name": "Artist"}]},
+            {"id": 4, "name": "Song", "artists": [{"name": "Artist2"}]},
+        ]
+        self.assertEqual([2], [row["id"] for row in rank_netease_songs("Song", "Artist", songs)])
+
+    def test_known_artist_alias_is_explicit_not_a_fuzzy_guess(self):
+        songs = [{"id": 1, "name": "Ｓｏｎｇ", "artists": [{"name": "別名"}]}]
+        self.assertEqual([], rank_netease_songs("Song", "Artist", songs))
+        self.assertEqual(songs, rank_netease_songs("Song", "Artist", songs, artist_aliases=["別名"]))
+
+    def test_short_bilingual_never_displaces_full_original(self):
+        songs = [
+            {"id": 1, "name": "Song(TVサイズ)", "artists": [{"name": "Artist"}], "popularity": 100},
+            {"id": 2, "name": "Song", "artists": [{"name": "Artist"}]},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("lyrics_source.netease_search", return_value=songs),
+            patch("lyrics_source.netease_lyrics", return_value={"lrc": {"lyric": "[00:01.00]完整原文"}}) as lyrics,
+            patch("lyrics_source.lrclib_search") as fallback,
+            patch("lyrics_source.read_netease_cookie", return_value=None),
+        ):
+            result = fetch_one("Song", "Artist", Path(temporary))
+        lyrics.assert_called_once_with(2, None)
+        fallback.assert_not_called()
+        self.assertEqual("not_found", result["translation_status"])
+
+    def test_short_version_requires_explicit_opt_in(self):
+        songs = [{"name": "Song (TV size)", "artists": [{"name": "Artist"}]}]
+        self.assertEqual([], rank_netease_songs("Song", "Artist", songs))
+        self.assertEqual(songs, rank_netease_songs("Song", "Artist", songs, allow_short_version=True))
+
+    def test_long_title_retry_keeps_original_identity_constraints(self):
+        title = "アニメじゃない-夢を忘れた古い地球人よ-"
+        self.assertEqual([title, "アニメじゃない"], title_queries(title))
+        songs = [
+            {"id": 1, "name": "アニメじゃない(TVサイズ)", "artists": [{"name": "新井正人"}]},
+            {"id": 2, "name": "アニメじゃない", "artists": [{"name": "別人"}]},
+            {"id": 3, "name": title, "artists": [{"name": "新井正人"}]},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("lyrics_source.netease_search", side_effect=[[], songs]) as search,
+            patch("lyrics_source.netease_lyrics", return_value={"lrc": {"lyric": "[00:01.00]原文"}}) as lyrics,
+            patch("lyrics_source.lrclib_search") as fallback,
+            patch("lyrics_source.read_netease_cookie", return_value=None),
+        ):
+            result = fetch_one(title, "新井正人", Path(temporary))
+        self.assertEqual(2, search.call_count)
+        self.assertEqual(("アニメじゃない", "新井正人", None), search.call_args.args)
+        lyrics.assert_called_once_with(3, None)
+        fallback.assert_not_called()
+        self.assertEqual("found", result["status"])
+
+    def test_lrclib_rejects_unrelated_empty_and_short_results(self):
+        hits = [
+            {"trackName": "Song", "artistName": "Other", "plainLyrics": "wrong"},
+            {"trackName": "Song(TVサイズ)", "artistName": "Artist", "plainLyrics": "short"},
+            {"trackName": "Song", "artistName": "Artist", "plainLyrics": ""},
+            {"trackName": "Song", "artistName": "Artist", "instrumental": True, "plainLyrics": "music"},
+        ]
+        self.assertIsNone(choose_lrclib_hit("Song", "Artist", hits))
+        hits.append({"trackName": "Song", "artistName": "Artist", "plainLyrics": "full"})
+        self.assertEqual("full", choose_lrclib_hit("Song", "Artist", hits)["plainLyrics"])
+
+    def test_missing_artist_does_not_silently_accept_title_only(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("lyrics_source.netease_search") as search:
+            result = fetch_one("Song", "", Path(temporary))
+        search.assert_not_called()
+        self.assertEqual("not_found", result["status"])
+
+    def test_one_broken_candidate_does_not_hide_next_eligible_result(self):
+        songs = [{"id": number, "name": "Song", "artists": [{"name": "Artist"}]} for number in (1, 2)]
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("lyrics_source.netease_search", return_value=songs),
+            patch("lyrics_source.netease_lyrics", side_effect=[OSError("unavailable"),
+                  {"lrc": {"lyric": "[00:01.00]原文"}}]),
+            patch("lyrics_source.read_netease_cookie", return_value=None),
+        ):
+            result = fetch_one("Song", "Artist", Path(temporary))
+        self.assertEqual(2, result["metadata"]["hit"]["id"])
+
     def test_fetch_one_prefers_netease_bilingual_before_lrclib(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             out_dir = Path(temporary)
@@ -164,6 +251,17 @@ class LyricsSourceTests(unittest.TestCase):
 
 
 class ManifestLyricsAcquisitionTests(unittest.TestCase):
+    def test_cover_queries_original_artist_without_changing_live_artist(self):
+        from index_concert import _resolve_missing_song_lyrics
+        sections = [{"id": "song_01", "type": "song", "title": "Live title", "artist": "Live singer",
+                     "lyrics_query": {"title": "Original title", "artist": "Original singer",
+                                      "title_aliases": ["Known alias"]}}]
+        with tempfile.TemporaryDirectory() as temporary, patch("index_concert.fetch_one", return_value={}) as fetch:
+            _resolve_missing_song_lyrics(sections, Path(temporary), None)
+        self.assertEqual(("Original title", "Original singer"), fetch.call_args.args[:2])
+        self.assertEqual(["Known alias"], fetch.call_args.kwargs["title_aliases"])
+        self.assertEqual("Live singer", sections[0]["artist"])
+
     @staticmethod
     def _base_files(root: Path) -> tuple[Path, Path, Path, Path]:
         concert_dir = root / "concert"

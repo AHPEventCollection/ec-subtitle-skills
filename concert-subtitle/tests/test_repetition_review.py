@@ -136,6 +136,8 @@ def write_concert(root: Path, events: list[dict] | None = None) -> Path:
     write_json(section_dir / "status.json", {"status": "approved", "history": []})
     (section_dir / "lyrics.lrc").write_bytes((FIXTURE / "lyrics.lrc").read_bytes())
     write_wav(section_dir / "audio.wav")
+    from sofa_fixture import seed_sofa
+    seed_sofa(section_dir)
     return concert
 
 

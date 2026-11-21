@@ -4,11 +4,14 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+from statistics import median
+
 from common import (
     SCHEMA_VERSION,
     VERSION,
     canonical_hash,
     console_version,
+    load_events,
     package_input_hash,
     read_json,
     utc_now,
@@ -46,6 +49,29 @@ HIGH_RISK_SIGNALS = {
     "off_camera_speech",
     "crowd_interjections",
 }
+
+
+def machine_indicators(section_dir: Path) -> dict[str, Any] | None:
+    """Numbers a script can measure from the draft; they hint at risk and prove nothing."""
+    path = section_dir / "events.json"
+    if not path.is_file():
+        return None
+    spans = sorted(
+        (float(event["start"]), float(event["end"]))
+        for event in load_events(path)
+        if isinstance(event.get("start"), (int, float)) and isinstance(event.get("end"), (int, float))
+    )
+    if len(spans) < 2:
+        return None
+    minutes = max((spans[-1][1] - spans[0][0]) / 60, 1e-6)
+    gaps = [later[0] - earlier[1] for earlier, later in zip(spans, spans[1:])]
+    return {
+        "event_count": len(spans),
+        "events_per_minute": round(len(spans) / minutes, 1),
+        "short_event_share": round(sum(end - start < 1.2 for start, end in spans) / len(spans), 2),
+        "back_to_back_share": round(sum(gap < 0.15 for gap in gaps) / len(gaps), 2),
+        "median_gap_seconds": round(median(gaps), 2),
+    }
 
 
 def assessment_path(section_dir: Path) -> Path:
@@ -106,7 +132,12 @@ def validate_assessment(
         )
     if not evidence_basis or evidence_basis - EVIDENCE_BASES:
         failures.append({"code": "invalid_mc_complexity_evidence_basis"})
-    if not evidence_basis & AUDIO_EVIDENCE_BASES:
+    has_audio_evidence = bool(evidence_basis & AUDIO_EVIDENCE_BASES)
+    if assessment.get("provisional") is True:
+        # A provisional grading is by definition one nobody has listened to yet
+        if has_audio_evidence:
+            failures.append({"code": "mc_complexity_provisional_mismatch"})
+    elif not has_audio_evidence:
         failures.append({"code": "mc_complexity_missing_audio_review"})
 
     if (
@@ -160,8 +191,9 @@ def assess_section(
         raise ValueError(f"未知MC风险信号：{', '.join(sorted(signals - RISK_SIGNALS))}")
     if not evidence_basis or evidence_basis - EVIDENCE_BASES:
         raise ValueError("MC复杂度评估必须使用受支持的证据类型")
-    if not evidence_basis & AUDIO_EVIDENCE_BASES:
-        raise ValueError("MC复杂度评估必须包含连续音画或音频回听，静态画面和ASR不足以分级")
+    # Without listening evidence the grading is recorded as provisional: it keeps drafting
+    # and review exports moving, and approval stays closed until a person has listened
+    provisional = not evidence_basis & AUDIO_EVIDENCE_BASES
 
     risk_level, manual_required, reflow_policy = derive_policy(
         classification,
@@ -184,6 +216,9 @@ def assess_section(
         "assessed_by": reviewer,
         "assessed_at": utc_now(),
     }
+    if provisional:
+        result["provisional"] = True
+        result["machine_indicators"] = machine_indicators(section_dir)
     write_json(assessment_path(section_dir), result)
     return result
 
@@ -232,6 +267,10 @@ def main() -> int:
     print(f"section={result['section_id']}")
     print(f"risk_level={result['risk_level']}")
     print(f"automatic_reflow_policy={result['automatic_reflow_policy']}")
+    if result.get("provisional"):
+        print("provisional=true：仅机器证据，可继续出稿；人工回听后需带audio_review或"
+              "continuous_av_review重新记录，否则不能批准")
+        print(f"machine_indicators={result['machine_indicators']}")
     return 0
 
 

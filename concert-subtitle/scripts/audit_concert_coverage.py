@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from common import (
+    GAP_DISPOSITIONS,
     SCHEMA_VERSION,
     VERSION,
     canonical_hash,
@@ -21,13 +22,7 @@ RESOLVED_CANDIDATE_STATUSES = {
     "crowd_nonlexical",
     "rejected_hallucination",
 }
-RESOLVED_GAP_DISPOSITIONS = {
-    "approved_speech",
-    "crowd_nonlexical",
-    "credits",
-    "music_only",
-    "no_speech",
-}
+RESOLVED_GAP_DISPOSITIONS = set(GAP_DISPOSITIONS)
 GAP_TOLERANCE_SECONDS = 0.5
 
 
@@ -95,7 +90,13 @@ def audit_coverage(concert_dir: Path) -> dict[str, Any]:
     decisions_data = (
         read_json(decisions_path) if decisions_path.is_file() else {}
     )
-    decisions = decisions_data.get("decisions") or []
+    # Gaps named when the Manifest was built already carry a ruling; later rulings are
+    # still recorded in the decisions file
+    decisions = [
+        gap
+        for gap in manifest.get("timeline_gaps") or []
+        if gap.get("disposition") in RESOLVED_GAP_DISPOSITIONS
+    ] + list(decisions_data.get("decisions") or [])
     unresolved_gaps = [
         gap for gap in gaps if not _gap_is_resolved(gap, decisions)
     ]
