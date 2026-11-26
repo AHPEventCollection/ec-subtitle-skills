@@ -5,6 +5,8 @@ import hashlib
 import uuid
 from pathlib import Path
 
+from common import delivery_output
+
 
 def _workspace_files(source: Path, destination: Path) -> dict[Path, Path]:
     if any(p.is_symlink() or getattr(p.lstat(), "st_reparse_tag", 0) == 0xA0000003
@@ -29,6 +31,18 @@ def _workspace_files(source: Path, destination: Path) -> dict[Path, Path]:
             if mapped in files.values():
                 raise ValueError(f"归档路径冲突：{mapped}")
             files[path] = mapped
+    output = delivery_output(source)
+    if output != source / "output" and output.is_dir():
+        if output == destination or output in destination.parents or destination in output.parents:
+            raise ValueError("归档与成品目录不得相同或互相包含")
+        for path in output.rglob("*"):
+            if path.is_symlink() or getattr(path.lstat(), "st_reparse_tag", 0) == 0xA0000003:
+                raise ValueError(f"成品目录包含链接，需先明确归档范围：{path}")
+            if path.is_file():
+                relative = path.relative_to(output)
+                if relative in files.values():
+                    raise ValueError(f"归档路径冲突：{relative}")
+                files[path] = relative
     return files
 
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from common import delivery_output
+
 
 HUMAN_CHECK_ITEMS = (
     "已播放开头、中段、结尾并确认时间轴没有整体偏移或后段漂移",
@@ -43,8 +45,8 @@ def _read_report(
 
 def review_check_issues(mv_dir: Path, version: int) -> dict[str, list[str]]:
     """Read existing reports without creating or changing human review decisions."""
-    video = mv_dir / "output" / f"{mv_dir.name}.hardsub.v{version:02d}.mp4"
-    subtitle = mv_dir / "output" / f"{mv_dir.name}.subtitle.v{version:02d}.ass"
+    video = delivery_output(mv_dir) / f"{mv_dir.name}.hardsub.v{version:02d}.mp4"
+    subtitle = delivery_output(mv_dir) / f"{mv_dir.name}.subtitle.v{version:02d}.ass"
     artifacts = (video, subtitle)
     machine = mv_dir / "review" / f"final-v{version:02d}-machine-check.md"
     human = mv_dir / "review" / f"final-v{version:02d}-human-check.md"

@@ -403,6 +403,22 @@ class ArtifactWorkflowTests(unittest.TestCase):
             path.write_text(text.replace("已核实的完整介绍", "待补正文"), encoding="utf-8")
             self.assertFalse(_copy_ready(path, credit))
 
+    def test_official_copy_accepts_plain_credit_with_legacy_source_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "copy.md"
+            credit = "中文歌词来源：官方YouTube中文字幕"
+            text = "\n\n".join(
+                f"## {platform}\n标题：标题\n已核实的歌曲介绍\n油管自带官中字幕\n"
+                "使用技能：music-video-subtitle v2.20"
+                for platform in ("微博", "小红书", "B站", "视频号")
+            )
+            path.write_text(text, encoding="utf-8")
+            self.assertTrue(_copy_ready(path, credit))
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+            self.assertFalse(_copy_ready(path, "中文歌词来源：网易云音乐"))
+            path.write_text(text.replace("油管自带官中字幕", "", 1), encoding="utf-8")
+            self.assertFalse(_copy_ready(path, credit))
+
     def test_build_subtitle_promotes_only_checked_alignment_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -624,8 +640,8 @@ class ArtifactWorkflowTests(unittest.TestCase):
                 result = finish(mv_dir, candidate)
 
             self.assertEqual(status, result)
-            timing_text = (mv_dir / "review" / "final-v01-timings.md").read_text(encoding="utf-8")
-            self.assertIn("实际编码器　h264_nvenc", timing_text)
+            self.assertFalse((mv_dir / "review" / "final-v01-timings.md").exists())
+            self.assertIn("实际编码器　h264_nvenc", (mv_dir / "review" / "final-v01-encoding.txt").read_text(encoding="utf-8"))
             self.assertTrue((mv_dir / "subtitle" / "master.ass").is_file())
             self.assertFalse((mv_dir / "subtitle" / "master.srt").exists())
             self.assertEqual(

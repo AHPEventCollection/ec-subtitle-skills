@@ -309,8 +309,8 @@ def _sample_source_frames(mv_dir: Path, source: Path, ffmpeg: str) -> Path:
                 "- 抽样间隔　20秒",
                 "- 代表帧上限　12",
                 f"- 实际代表帧　{len(sampled)}",
-                "- 候选生成　不因本项暂停",
-                "- 后续规则　代表帧疑似连续歌词卡时，在确认master.ass前补做逐句画面对照",
+                "- 本项是补充抽样，不能代替取源后的source-visual-audit前置检查",
+                "- 后续规则　发现成体系歌词时优先采用画面歌词正文、断句及显示时间，停止重复机器对齐",
                 "",
             ]
         ),
@@ -321,6 +321,9 @@ def _sample_source_frames(mv_dir: Path, source: Path, ffmpeg: str) -> Path:
 def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
     mv_dir = ensure_workspace(mv_dir)
     from official_subtitle import discover_official_subtitle
+    from structure_review import start_structure_analysis
+
+    start_structure_analysis(mv_dir)
 
     if discover_official_subtitle(mv_dir) is not None:
         raise ValueError("已发现官方人工字幕，请先使用official-subtitle-prepare，不按缺少日文轨启动SOFA")
@@ -371,7 +374,7 @@ def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
                 "- 正式ASS预览　候选确认并提升为master.ass后再生成",
                 "- 人工主字幕　未修改",
                 f"- 结构校准入口　{structure_instructions}",
-                "- 下一步　主线程识别完整一番/二番，校准代表段并生成结构推广候选，再进行整曲人工复对",
+                "- 下一步　沿用整曲粗结构，核对完整分组及变体，导出原始SOFA和独立音频锚点，在现有编辑器并列查看与预览平均建议，再完成整曲复对",
                 "",
             ]
         ),

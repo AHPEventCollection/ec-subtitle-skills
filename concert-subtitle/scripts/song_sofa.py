@@ -160,6 +160,10 @@ def require_song_sofa(section_dir, package=None, events=None, report=None):
     if report is None:
         path = section_dir / "report.json"
         report = read_json(path) if path.is_file() else {}
+    if "source_caption_timing" in report:
+        from source_caption import verify
+        verify(section_dir, package, events, report)
+        return
     actual = verified_alignment(section_dir, package, report)
     correction = report.get("sofa_human_retime")
     if correction is not None:
@@ -239,7 +243,8 @@ def check_song_sofa(section_dir, package, events, report):
     try:
         require_song_sofa(section_dir, package, events, report)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        return [{"code": "song_sofa_unverified", "detail": str(error)}]
+        code = "source_caption_unverified" if "source_caption_timing" in (report or {}) else "song_sofa_unverified"
+        return [{"code": code, "detail": str(error)}]
     return []
 
 
@@ -531,6 +536,14 @@ def batch(concert_dir, section_ids=None, readings_path=None, adopt_results=False
         try:
             if not (section_dir / "events.json").is_file():
                 raise ValueError("缺少events.json，先用draft_song.py生成完整歌曲事件")
+            report_path = section_dir / "report.json"
+            current_report = read_json(report_path) if report_path.is_file() else {}
+            if "source_caption_timing" in current_report:
+                require_song_sofa(section_dir, report=current_report)
+                row.update(skipped="verified_source_captions")
+                rows.append(row)
+                print(f"{section['id']}: 已采用画面歌词，跳过SOFA", flush=True)
+                continue
             receipt = run_alignment(section_dir, ensure_plan(section_dir, readings_path),
                                     ap_detector, reuse_separation)
             record = read_json(receipt)

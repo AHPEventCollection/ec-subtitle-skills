@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+from common import delivery_output
 
 PLATFORMS = ("微博", "小红书", "B站", "视频号")
 FIELD = re.compile(r"^(标题|正文|话题|标签|原视频|转载链接|上一篇笔记ID|章节评论|发布备注)：(.*)$")
@@ -63,11 +67,11 @@ def resolve_copy(mv_dir: Path, explicit: Path | None = None) -> Path:
         if not explicit.is_file():
             raise FileNotFoundError(f"指定文案不存在：{explicit}")
         return explicit
-    videos = list((mv_dir / "output").glob(f"{mv_dir.name}.hardsub.v*.mp4"))
+    videos = list((delivery_output(mv_dir)).glob(f"{mv_dir.name}.hardsub.v*.mp4"))
     versions = [int(m[1]) for p in videos
                 if (m := re.fullmatch(re.escape(mv_dir.name) + r"\.hardsub\.v(\d+)\.mp4", p.name))]
     if versions:
-        formal = mv_dir / "output" / f"{mv_dir.name}.publish-copy.v{max(versions):02d}.md"
+        formal = delivery_output(mv_dir) / f"{mv_dir.name}.publish-copy.v{max(versions):02d}.md"
         if not formal.is_file():
             raise FileNotFoundError(f"当前成品缺少同版本正式文案：{formal}")
         return formal
@@ -103,6 +107,32 @@ def check_posts(posts: dict[str, Post], platforms: list[str], require_previous: 
     return issues
 
 
+def check_video_channel_title(mv_dir: Path, posts: dict[str, Post]) -> list[str]:
+    """Apply the project's editorial limits, not guessed live platform limits."""
+    post = posts.get("视频号")
+    if post is None:
+        return []
+    config = next((p / ".subtitle-publish.json" for p in (mv_dir, *mv_dir.parents)
+                   if (p / ".subtitle-publish.json").is_file()), None)
+    if config is None:
+        return []
+    policy = json.loads(config.read_text(encoding="utf-8-sig")).get("video_channel_title")
+    if policy is None:
+        return []
+    low, high = policy["min_length"], policy["max_length"]
+    if type(low) is not int or type(high) is not int or not 1 <= low <= high:
+        raise ValueError("视频号本地标题长度配置无效")
+    title = post.title.strip()
+    issues = []
+    if not low <= len(title) <= high:
+        issues.append(f"视频号：短标题须符合本机{low}至{high}字符约定，当前{len(title)}字符")
+    if policy.get("plain_text_only") and any(
+        c != " " and unicodedata.category(c)[0] not in "LNM" for c in title
+    ):
+        issues.append("视频号：本机短标题只用文字、数字和空格，不含书名号、标点或特殊符号")
+    return issues
+
+
 def check_title_preference(mv_dir: Path, posts: dict[str, Post]) -> list[str]:
     """An explicit original song title is authoritative for this workspace."""
     preference = mv_dir / "work" / "publish-title.txt"
@@ -114,6 +144,8 @@ def check_title_preference(mv_dir: Path, posts: dict[str, Post]) -> list[str]:
     issues = []
     for platform, post in posts.items():
         if song not in post.title:
+            if platform == "视频号" and song in post.body:
+                continue
             issues.append(f"{platform}：标题未保留指定原文歌名《{song}》")
         if platform == "小红书" and len(post.title) > 20:
             issues.append("小红书：标题超过20字，应缩短前缀，保留原文歌名")
@@ -131,12 +163,13 @@ def preflight(mv_dir: Path, explicit: Path | None = None, require_previous: bool
         raise ValueError("发布平台声明为空、重复或含未知平台")
     issues = check_posts(posts, platforms, require_previous)
     issues.extend(check_title_preference(mv_dir, posts))
+    issues.extend(check_video_channel_title(mv_dir, posts))
     lines = ["# 发布准备检查", "", f"文案真相源：{copy}", "原文件只读，未同步或改写旧草稿", ""]
     version = re.search(r"\.publish-copy\.v(\d+)\.md$", copy.name)
     if version:
         stem = f"{mv_dir.name}.hardsub.v{int(version[1]):02d}.mp4"
-        video = mv_dir / "output" / stem
-        covers = [p for p in (mv_dir / "output").glob(
+        video = delivery_output(mv_dir) / stem
+        covers = [p for p in (delivery_output(mv_dir)).glob(
             f"{mv_dir.name}.cover.v{int(version[1]):02d}.*"
         ) if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
         if not video.is_file() or video.stat().st_size == 0:

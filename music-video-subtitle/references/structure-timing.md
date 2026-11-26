@@ -1,62 +1,85 @@
-# 完整代表段与结构推广
+# 歌曲结构、乐句复用与交叉检查
 
-机器初稿生成后，先校准完整的一番或二番，再把时间结构用于其他部分。官方字幕优先分支保留既有正文与初始时间；确需修订其时间轴时也可使用本方法
+精修时间轴之前，先结合整曲歌词与实际音频判断段落顺序、重复、增删与变奏，记录在review/structure/整曲结构.txt。结构由执行者分析，不要求用户填写，不预设一定重复三次。现有全曲SOFA初稿继续提供独立时间依据；本轮先减少重复精修，不声称省去了整曲对齐计算
 
-## 结构由主线程识别
-
-`build-candidate`在`review/structure/start.md`交代后续工序，并建立`review/structure.tsv`表头。主线程根据已知歌词与独立音频填写，不要求用户填写，不照抄LRC时间
-
-字段依次为`cycle、part、role、first、last、start、end、beats、complete、evidence`，使用制表符
-
-- `cycle`是演唱轮次，同一结构的`part`在各轮使用相同名称
-- `role`为`verse`、`prechorus`、`chorus`、`bridge`或`other`
-- `first`、`last`是初稿事件的一基闭区间
-- `start`、`end`是独立音频核实的音乐结构首尾，使用MV全片时间，可写`MM:SS.mmm`
-- `beats`记录该部分的拍数假设，4拍/8拍乐句作为定位线索，实际音频决定起点与速度
-- `complete=yes`只表示经过定位确认的完整部分，`evidence`具体说明使用的独立音频、起句和收尾依据
-
-代表轮必须覆盖完整主歌到副歌，中间过渡不能漏。可选完整一番或二番，先保证完整性，再比较哪一轮更清楚。短副歌、ASR准确率或固定秒数不能替代这一判断，长结构不为满足旧时长限制而被截掉
-
-填写大致起止后可运行音频节奏分析，结合回听核对拍数与4拍/8拍分组
+## 开始与初稿
 
 ```powershell
-python scripts/mv_pipeline.py structure-rhythm --mv-dir "<mv-dir>" --candidate "<initial-candidate.srt>"
+python -B $pipeline structure-start --mv-dir $mvDir
+# 执行者完成整曲粗结构，随后沿用官方字幕或SOFA初稿流程
+python -B $pipeline structure-prepare --mv-dir $mvDir --candidate "<初稿.srt>"
 ```
 
-输出`rhythm-hints.md`保留半速/倍速候选，证据不足时不推定固定拍数
+默认准备完整歌曲的reference.srt和review/phrases.tsv，冻结source-events.tsv作为独立初稿。自动按重复文字草拟对应句，边界只是带上下文的搜索窗口，reference=no、evidence为空；这些文字关系不是已确认音乐结构，不能不看音频就填成完成。旋律相同但歌词不同的段落由执行者补入，不要求歌词完全相同
 
-## 校准与推广
+已有人工文件不覆盖；原始歌词、译文、顺序和事件数保留。初稿正文或断句变化后，保留现有校对稿并重新匹配受影响的句子，不能旧编号直接套新字幕。没有重复时也保留完整歌曲，按普通精修继续，不增加结构审批
 
-在Skill目录执行：
+## 乐句对应表
+
+每行是一组对应乐句中的一次出现，字段如下
+
+|字段|含义|
+|---|---|
+|group、occurrence、label|对应组、该次出现的唯一标识、可读名称|
+|cue_ids|初稿中稳定事件ID，多个位置用竖线分隔，缺句用短横线占位；不等同于在线编辑器句ID|
+|start、end|音乐窗口首尾，使用完整视频时间；根据音频核实，不把字幕自身首尾假装独立音乐证据|
+|anchors|可选内部音乐锚点，用竖线分隔，严格递增；首尾无需重复填写|
+|reference|每组最多一个yes，其余no；不同乐句可以选不同出现位置|
+|evidence|实际歌词、音频特征及上下文支持对应关系的依据，未核实留空|
+|voice_mode、performer|solo、group或unknown；歌者用已确认身份或本曲稳定匿名ID|
+|voice_status、voice_evidence|candidate或confirmed及其独立音频、连续音画或用户纠正依据|
+|variant、variant_note|可选same、variant、unknown及变体依据，未填按unknown处理|
+|group_complete|可选yes/no，核对整曲所有出现位置后才填yes，未填不默认参与平均|
+
+优先按完整乐句或几个有明确对应位置的句子建组，不强制完整一番/二番作为唯一模板。一个副歌多了一句，可在其他轮次相应位置留空，其余句照常复用；同一首歌内每句只能属于一个区间。不同词数或断句数量应显式对齐位置，不能按行数自动平分或错位补齐
+
+默认reference=no，完整分组和每遍原始SOFA送入现有编辑器并列校对，在共同音乐坐标上计算平均建议，预览后由操作者选择采用。仅明确需要旧版参考推广时才选最清楚的一次，不默认第一遍正确。保留整曲上下文，编辑器始终使用完整视频，用户已有人工修改优先保留
+
+## 独立音频对应
 
 ```powershell
-python scripts/mv_pipeline.py structure-prepare --mv-dir "<mv-dir>" --candidate "<initial-candidate.srt>" --cycle 1
+python -B $pipeline structure-audio --mv-dir $mvDir
 ```
 
-`--cycle`可省略，默认选择第一轮结构完整的候选。`review/structure/reference.srt`保存完整代表段，时间仍是MV全片时间。候选复对继续使用完整原视频与同名SRT，不重新编码或截短MV
+该命令仅复用既有SOFA Profile中的librosa/numpy和FFmpeg，不运行SOFA模型，不新增依赖。对有依据的对应窗口提取原片真实音轨的色度特征，使用DTW求局部时间对应，另用MFCC路径核对可靠性，记录在audio-pairs.tsv，说明在audio-correspondence.txt，具体判据见[重复段资料](repeat-evidence.md)。默认分析步长50ms，长窗口为控制内存可增大步长，实际值写入报告；音乐特征不是精确字头检测，也不是歌者识别
 
-查看`review/structure/review.md`所列完整时间窗口，校准整轮的句首、句尾与发声。保留日中正文、顺序和事件数；断句数量需要改变时先更新初稿与结构，在新审核目录重建参考
+映射点严格递增，保留完整窗口，遇到静音或太短片段保留局部复核。输出平均特征距离和锚点数量供执行者判断，不把距离数值冒充已校准的概率。录音室重复、现场速度变化、升调、改旋律均要核对结果；不合适的关系留空或拆成更小乐句，不强套模板
+
+首尾范围只负责限定搜索，句首句尾必须位于真实演唱位置。不要把每句自身的字幕首尾当作它唯一的两个音乐锚点，否则交叉检查会退化为自我验证
+
+音频映射绑定当前素材位置、大小、修改时间及乐句表；材料变化时拒绝旧映射。没有DTW映射时可用明确的内部音乐锚点，最后才用首尾比例生成粗候选，并明确标为boundary_ratio_only，不当作精确音频对齐
+
+## 复用、交叉检查与演唱归属
 
 ```powershell
-python scripts/mv_pipeline.py structure-propose --mv-dir "<mv-dir>"
+python -B $pipeline structure-propose --mv-dir $mvDir
 ```
 
-根据结构对应关系和独立音频中的4拍/8拍乐句锚点做分段线性映射，保留目标段自己的歌词与翻译。不同歌词或细微旋律变化不直接排除参考，字幕边界保留相对乐句位置，不机械吸附拍点
+默认reference=no时，此命令把编辑器回灌后的reference.srt保存为整曲structure-candidate.srt，不自动复制或采用平均。显式设置reference=yes的旧版推广才按参考句映射其余段落。目标自己的中文、原文、独有句及已有人工时间改动始终保留，不把变奏或缺句扩散成全曲重做
 
-生成`review/structure/structure-candidate.srt`整曲候选，并刷新原视频的同名候选SRT。`usage.tsv`逐行列出参考位置、已映射部分与需要局部校正的原因，`transfer.md`用文字报告覆盖情况
+交叉检查另外使用不可变source-events.tsv，对每次出现排除自身，再由其他各遍独立原始时间和音频关系预测其位置。crosscheck.tsv记录预测、起止偏差、其他遍之间的分歧及证据类型；参考句同样接受检查。只有两遍时只能显示不一致，不能判定哪一遍正确；多遍一致也需要结合实际发声
 
-目标段因变奏或断句差异产生重叠时，保留全部候选时间与参考记录，将冲突行标成局部复核并在`transfer.md`列出位置。修订后才能审定，审定入口仍拒绝重叠，不回退为整曲独立重做。代表段自身有重叠则先校正参考再传播
+transfer.txt列出映射、人工保留、独有或待核对数量及主要差异。没有自动错误阈值、自动裁重叠或自动批准。候选允许保留局部冲突用于编辑，最终审定仍检查正时长、零重叠和媒体范围
 
-拍数或结构增删、不同断句数量、参考段未覆盖的部分会保留原候选并标记局部复核，附上可用参考范围。音频锚点不足时明确写明只参考结构首尾比例，不把它当作精确节拍匹配。全部已映射部分仍需检查不同歌词的具体发声
+演唱归属与时间结构分开记录。先区分单人、接唱、齐唱，再以多处清晰独唱建立稳定歌者参照；同一结构换人时保留各遍不同身份。结构推断、单张近景或音频相似分数本身不能把candidate变为confirmed。识别信息随编辑器角色与备注交付；本轮没有自动声纹分类或正式ASS分色功能
 
-在整曲候选中校正差异，用户确认后才使用既有审定入口：
+## 使用现有字幕编辑器
 
-编辑`structure-candidate.srt`后，先运行`structure-preview --mv-dir "<mv-dir>"`刷新原视频旁的同名SRT。该入口保留人工时间改动，不重新生成或覆盖候选；仍有重叠时在复对说明中明确标记，不能进入审定
+按[编辑器交接](editor-handoff.md)将整曲参考或候选导出为原生校对ASS，配好同名视频和波形，读取实际保存的reviewed.ass再导回。使用原有一次整曲确认，不增加另一张审核表或独立网页
 
 ```powershell
-python scripts/mv_pipeline.py build-subtitle --mv-dir "<mv-dir>" --candidate "<mv-dir>/review/structure/structure-candidate.srt"
+python -B $pipeline structure-editor-export --mv-dir $mvDir --target reference
+# 用户已有修改或执行者参考校准后，读取实际保存稿
+python -B $pipeline structure-editor-import --mv-dir $mvDir --target reference --reviewed "<已保存参考.ass>"
+python -B $pipeline structure-propose --mv-dir $mvDir
+python -B $pipeline structure-editor-export --mv-dir $mvDir --target candidate
+python -B $pipeline structure-editor-import --mv-dir $mvDir --target candidate --reviewed "<已保存整曲候选.ass>"
+# 只有用户明确确认当前整曲候选后才执行
+python -B $pipeline build-subtitle --mv-dir $mvDir --candidate "$mvDir/review/structure/structure-candidate.srt"
 ```
 
-入口重新回读初稿、结构、代表段、音频参考与逐行覆盖记录，拒绝过期结果。此后继续既有样式、预览和出片流程，不引入演唱会状态机，不自动覆盖`subtitle/master.ass`
+只改候选SRT需要刷新原片旁字幕时使用structure-preview，不重新生成映射覆盖人工调整。官方字幕路线沿用冻结原文与顺序的核对，官方中文不因结构分析重新查网易云
 
-修改过的代表SRT和整曲候选不自动覆盖。重新定位或改变模板时，由主线程将现有`review/structure`目录改名保留为审核备份，再运行`structure-prepare`建立新一轮；不删除旧目录或要求用户整理文件，也不能重跑初稿后跳过已经校准的代表段
+## 旧整轮工程兼容
+
+旧structure.tsv、selection.tsv、reference.srt及usage.tsv保持可读，显式structure-prepare --cycle沿用原有完整一番/二番工具，不就地转换已编辑工程。旧模式的structure-rhythm仍提供拍数候选。新任务默认乐句模式，不再要求完整主歌到副歌才能开始复用；这项调整仅在MV Skill实施，演唱会流程未同步更改

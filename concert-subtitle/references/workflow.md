@@ -19,6 +19,8 @@
 
 ## 阶段A：开工准备
 
+取得片源后先按[片源画面歌词优先](source-picture-lyrics.md)检查各歌曲区间。成体系可用的画面歌词直接提供正文、断句及显示时间，只补缺失译文或局部疑点，不先跑整场识别、外部歌词查询、人声分离和SOFA来重新取得已有信息
+
 先把本场资料查询和素材分析写入`input/concert-context.md`，沿用已有资料，新增事实附来源链接
 
 |内容|准备结果|
@@ -147,6 +149,8 @@ Manifest同时记录`timeline_gaps`（区间外每段时间及其`disposition`�
 
 ### 歌曲
 
+本阶段先按[片源画面歌词优先](source-picture-lyrics.md)选择路线；完整画面字幕已采用的歌曲使用`source_caption.py adopt/verify`，下方SOFA命令只用于缺少可用字幕时间的歌曲。`batch`会核验并跳过已采用画面时间的段，证据失效时报告该段，不自动重跑覆盖
+
 ```powershell
 python scripts/draft_song.py table --section-dir "<song-section-dir>"
 python scripts/draft_song.py apply --section-dir "<song-section-dir>"
@@ -155,7 +159,7 @@ python scripts/song_sofa.py batch --concert-dir "<concert-dir>" --readings "<读
 
 `draft_song.py table`把已知歌词与译文逐行配成`evidence/song-draft.tsv`，LRC按时间戳配对，缺译文和英文标点问题写在`note`列；补齐后`apply`为每一行已知歌词生成一个尚未定时的事件。行数不能增删，现场删唱、改词和重复唱按[质量gate](quality-gates.md#歌曲正文)单独记录
 
-时间由[SOFA](song-sofa.md)生成：`batch`为每首歌和每个含唱词的串烧做音素计划、人声分离和SOFA，带`--adopt`时把核验通过的时间写回事件。英文、专名等假名转换无法确定的读音会被一次性列出，在读音表里补上实际唱法后重跑。也可逐首运行`plan`、`run`、`adopt`。不再以ASR词时间拼装歌曲检查稿
+没有可用画面歌词时间的歌曲由[SOFA](song-sofa.md)生成时间：`batch`为所选未采用画面时间的歌曲和含唱词串烧做音素计划、人声分离和SOFA，带`--adopt`时把核验通过的时间写回事件。英文、专名等假名转换无法确定的读音会被一次性列出，在读音表里补上实际唱法后重跑。也可逐首运行`plan`、`run`、`adopt`。不以ASR词时间拼装歌曲检查稿
 
 ### MC
 
@@ -339,6 +343,8 @@ python scripts/review_section.py `
 仅在本次确实删段或拼接时使用[剪辑时间映射](edit-timeline.md)，视频、字幕、章节与进度条共用保留区间。未剪辑的场次不配置、不增加短版制作步骤
 
 ### 终版编码与输出目录
+
+该目录是整套成品目录，最终视频、正式字幕、定稿文案及全部封面同属其根目录。压制成功后入口将正式字幕及`output/交付`中已准备的文件放到成片旁；已有不同内容拒绝覆盖。之后新增或修改文案、封面直接使用成片所在目录，不再只写工作区，不再询问是否合并交付
 
 `render`默认`--encoder auto`，依次实测`h264_nvenc`、`h264_qsv`、`h264_amf`，选首个成功者；全部不可用时明确提示并回退`libx264`。指定某个硬件编码器失败则停止；`--encoder cpu`显式使用CPU。硬件试编码及正式压制均经过共享GPU单槽队列，取得队列后再次核对输入；字幕滤镜仍由CPU处理，不宣称整条链路都在显卡上
 

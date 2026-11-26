@@ -6,7 +6,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +14,10 @@ from alignment_workflow import (
     prepare_alignment,
     validate_alignment_candidates,
 )
-from chinese_source import read_chinese_source, record_chinese_source
+from chinese_source import OFFICIAL_CREDIT, read_chinese_source, record_chinese_source
 from common import (
     VERSION,
+    delivery_output,
     MP4_COPY_AUDIO,
     ensure_workspace,
     find_master_subtitle,
@@ -93,6 +93,37 @@ def prepare_official_review(
 
 def initialize(mv_dir: Path) -> Path:
     return ensure_workspace(mv_dir)
+
+
+def source_visual_audit(mv_dir: Path) -> Path:
+    """Inspect the source before choosing a lyric/alignment route; no model is started."""
+    mv_dir = ensure_workspace(mv_dir)
+    source = preview_source(mv_dir)
+    ffmpeg = str(resolve_binary("ffmpeg"))
+    info = probe_media(source)
+    duration = float(info.duration)
+    if duration <= 0:
+        raise ValueError("片源时长无效")
+    folder = mv_dir / "review" / "source-visual-audit" / "initial"
+    folder.mkdir(parents=True, exist_ok=True)
+    frames, rows = [], []
+    for i in range(12):
+        point = duration * (i + .5) / 12
+        frame = folder / f"frame-{i + 1:03d}.jpg"
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-ss", str(point), "-i", str(source), "-frames:v", "1",
+                        "-vf", "scale=960:-2", str(frame)], check=True)
+        if not frame.is_file() or not frame.stat().st_size:
+            raise RuntimeError("片源检查抽帧失败")
+        frames.append(frame)
+        rows.append(f"- {frame.name}　{format_review_timestamp(point)}")
+    contact_sheet(frames, folder / "contact-sheet.jpg", columns=3)
+    report = folder / "audit.md"
+    write_text(report, "# 片源歌词前置检查\n\n" + "\n".join(rows)
+               + "\n\n先查看图片判断歌词是否成体系；疑似存在时加密检查逐句覆盖及切换边界，"
+                 "据此制作字幕。未完成检查不启动常规歌词搜索、分离或SOFA。"
+                 "12帧仅作路线初筛，不代表全曲逐句核验\n")
+    return report
 
 
 def import_source(mv_dir: Path, source: Path) -> Path:
@@ -435,16 +466,10 @@ def finish(
     nvenc_cq: int = 18,
     nvenc_bitrate_kbps: int = 0,
 ) -> Path:
-    started = time.perf_counter()
-    timings: list[tuple[str, float]] = []
-
     def step(label: str, function: Any, *arguments: Any) -> Any:
         print(f"[MV] {label}开始", flush=True)
-        before = time.perf_counter()
         result = function(*arguments)
-        elapsed = time.perf_counter() - before
-        timings.append((label, elapsed))
-        print(f"[MV] {label}完成 {elapsed:.3f}秒", flush=True)
+        print(f"[MV] {label}完成", flush=True)
         return result
 
     # Validate options before creating any formal subtitle or media output.
@@ -482,21 +507,7 @@ def finish(
     ) and _available_cover_sources(mv_dir):
         step("文案与封面落盘", stage_delivery, mv_dir)
     status = delivery_status(mv_dir)
-    version = latest_version(mv_dir / "output", mv_dir.name)
-    report = mv_dir / "review" / f"final-v{version:02d}-timings.md"
-    encoding_report = mv_dir / "review" / f"final-v{version:02d}-encoding.txt"
-    encoding_details = (encoding_report.read_text(encoding="utf-8").strip()
-                        if encoding_report.is_file() else "实际编码器未确认：缺少本版本编码回执")
-    total = time.perf_counter() - started
-    write_text(report, "\n".join([
-        f"# 成品阶段耗时v{version:02d}", "",
-        encoding_details,
-        "- 计时范围　finish业务入口至交付状态，不含外层运行时启动和人工查看", "",
-        "|阶段|秒|", "|---|---:|",
-        *[f"|{label}|{elapsed:.3f}|" for label, elapsed in timings],
-        f"|合计|{total:.3f}|", "",
-    ]))
-    print(f"[MV] finish合计 {total:.3f}秒；阶段耗时：{report}", flush=True)
+    version = latest_version(delivery_output(mv_dir), mv_dir.name)
     print(f"[MV] 成品抽帧：{mv_dir / 'review' / f'final-v{version:02d}-contact-sheet.jpg'}", flush=True)
     return status
 
@@ -614,7 +625,8 @@ def render(
         ffmpeg, info, encoder, crf, preset, nvenc_cq, nvenc_bitrate_kbps,
     )
     encoder_args = _encoder_arguments(selected_encoder, crf, preset, nvenc_cq, nvenc_bitrate_kbps)
-    output_dir = mv_dir / "output"
+    output_dir = delivery_output(mv_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     version = next_version(output_dir, mv_dir.name)
     video = output_dir / f"{mv_dir.name}.hardsub.v{version:02d}.mp4"
     final_ass = output_dir / f"{mv_dir.name}.subtitle.v{version:02d}.ass"
@@ -742,11 +754,11 @@ def validate(
 ) -> Path:
     mv_dir = ensure_workspace(mv_dir)
     source = find_source_video(mv_dir)
-    version = latest_version(mv_dir / "output", mv_dir.name)
+    version = latest_version(delivery_output(mv_dir), mv_dir.name)
     final = (
         video.resolve()
         if video
-        else mv_dir / "output" / f"{mv_dir.name}.hardsub.v{version:02d}.mp4"
+        else delivery_output(mv_dir) / f"{mv_dir.name}.hardsub.v{version:02d}.mp4"
     )
     report = mv_dir / "review" / f"final-v{version:02d}-machine-check.md"
     write_text(report, f"# 成品机器检查v{version:02d}\n\n- 成品　{final}\n- 检查状态　未完成\n")
@@ -939,7 +951,8 @@ def _copy_ready(
     for index, (start, section) in enumerate(positions):
         body_start = start + len(section)
         body_end = positions[index + 1][0] if index + 1 < len(positions) else len(text)
-        if source_credit not in text[body_start:body_end]:
+        credits = (source_credit, "油管自带官中字幕") if source_credit == OFFICIAL_CREDIT else (source_credit,)
+        if not any(credit in text[body_start:body_end] for credit in credits):
             return False
     return not check_title_preference(mv_dir or path.parent.parent, parse_copy(text))
 
@@ -974,7 +987,7 @@ def stage_delivery(
     replace_cover: bool = False,
 ) -> Path:
     mv_dir = ensure_workspace(mv_dir)
-    output = mv_dir / "output"
+    output = delivery_output(mv_dir)
     version = latest_version(output, mv_dir.name)
     source_credit = read_chinese_source(mv_dir)
     copy_sections = _publish_copy_sections(mv_dir)
@@ -1055,7 +1068,7 @@ def delivery_status(mv_dir: Path) -> Path:
     from PIL import Image
 
     mv_dir = ensure_workspace(mv_dir)
-    output = mv_dir / "output"
+    output = delivery_output(mv_dir)
     version = latest_version(output, mv_dir.name)
     source_credit = read_chinese_source(mv_dir)
     copy_sections = _publish_copy_sections(mv_dir)
@@ -1112,8 +1125,8 @@ def delivery_check(mv_dir: Path) -> Path:
     from PIL import Image
 
     mv_dir = ensure_workspace(mv_dir)
-    version = latest_version(mv_dir / "output", mv_dir.name)
-    output = mv_dir / "output"
+    version = latest_version(delivery_output(mv_dir), mv_dir.name)
+    output = delivery_output(mv_dir)
     required = [
         output / f"{mv_dir.name}.hardsub.v{version:02d}.mp4",
         output / f"{mv_dir.name}.subtitle.v{version:02d}.ass",
@@ -1209,6 +1222,9 @@ def build_parser() -> argparse.ArgumentParser:
     waveform_parser.add_argument("--mv-dir", required=True, type=Path)
     waveform_parser.add_argument("--refresh", action="store_true", help="核对片源后重新生成现有波形")
 
+    source_audit_parser = subparsers.add_parser("source-visual-audit", help="先抽帧检查片源歌词，不运行对齐")
+    source_audit_parser.add_argument("--mv-dir", required=True, type=Path)
+
     lyrics_parser = subparsers.add_parser("lyrics")
     lyrics_parser.add_argument("--mv-dir", required=True, type=Path)
     lyrics_parser.add_argument("--netease-cookie-file", type=Path)
@@ -1274,6 +1290,19 @@ def build_parser() -> argparse.ArgumentParser:
     candidate_parser.add_argument("--mv-dir", required=True, type=Path)
     candidate_parser.add_argument("--runtime-root")
 
+    structure_start_parser = subparsers.add_parser("structure-start")
+    structure_start_parser.add_argument("--mv-dir", required=True, type=Path)
+    structure_audio_parser = subparsers.add_parser("structure-audio")
+    structure_audio_parser.add_argument("--mv-dir", required=True, type=Path)
+    evidence_parser = subparsers.add_parser("structure-editor-evidence")
+    for option in ("mv-dir", "state", "cue-map", "output"):
+        evidence_parser.add_argument("--"+option, required=True, type=Path)
+    for action in ("structure-editor-export", "structure-editor-import"):
+        command = subparsers.add_parser(action)
+        command.add_argument("--mv-dir", required=True, type=Path)
+        command.add_argument("--target", choices=("reference", "candidate"), default="reference")
+        if action.endswith("import"):
+            command.add_argument("--reviewed", required=True, type=Path)
     structure_prepare_parser = subparsers.add_parser("structure-prepare")
     structure_prepare_parser.add_argument("--mv-dir", required=True, type=Path)
     structure_prepare_parser.add_argument("--candidate", required=True, type=Path)
@@ -1353,6 +1382,10 @@ def main(argv: list[str] | None = None) -> int:
         "official-subtitle-review": ("media", "base"),
         "alignment-prepare": ("song", "base"),
         "build-candidate": ("song", "base"),
+        "structure-audio": ("media", "sofa"),
+        "structure-editor-evidence": ("media", "base"),
+        "structure-editor-export": ("media", "base"),
+        "structure-editor-import": ("media", "base"),
         "structure-prepare": ("media", "base"),
         "structure-propose": ("media", "base"),
         "structure-preview": ("media", "base"),
@@ -1360,6 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
         "build-subtitle": ("media", "base"),
         "import-source": ("media", "base"),
         "waveform": ("media", "base"),
+        "source-visual-audit": ("media", "base"),
         "style": ("media", "base"),
         "preview": ("media", "base"),
         "finish": ("media", "base"),
@@ -1391,6 +1425,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.action == "import-source":
             result = import_source(args.mv_dir, args.source)
+        elif args.action == "source-visual-audit":
+            result = source_visual_audit(args.mv_dir)
         elif args.action == "waveform":
             from waveform import generate_preview_waveform
 
@@ -1430,6 +1466,21 @@ def main(argv: list[str] | None = None) -> int:
             result = validate_alignment_candidates(args.mv_dir, args.mode)
         elif args.action == "build-candidate":
             result = build_song_candidate(args.mv_dir, args.runtime_root)
+        elif args.action == "structure-start":
+            from structure_review import start_structure_analysis
+            result = start_structure_analysis(ensure_workspace(args.mv_dir))
+        elif args.action == "structure-audio":
+            from phrase_audio import analyze_phrase_audio
+            result = analyze_phrase_audio(ensure_workspace(args.mv_dir))
+        elif args.action == "structure-editor-export":
+            from structure_review import export_structure_editor
+            result = export_structure_editor(ensure_workspace(args.mv_dir), args.target)
+        elif args.action == "structure-editor-evidence":
+            from repeat_evidence import export_existing_packet
+            result = export_existing_packet(ensure_workspace(args.mv_dir), args.state, args.cue_map, args.output)
+        elif args.action == "structure-editor-import":
+            from structure_review import import_structure_editor
+            result = import_structure_editor(ensure_workspace(args.mv_dir), args.reviewed, args.target)
         elif args.action == "structure-prepare":
             from structure_review import prepare_structure
             result = prepare_structure(args.mv_dir, args.candidate, args.cycle)

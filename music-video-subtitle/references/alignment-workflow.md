@@ -2,6 +2,8 @@
 
 ## 官方字幕优先分支
 
+进入本页前先完成[片源画面歌词检查](source-picture-lyrics.md)。有成体系可用画面歌词时直接采用，已可靠的正文、断句和显示时间不再进入本页的歌词搜索、分离或SOFA；本页仅处理仍缺少可用字幕的部分
+
 1. 取得片源后先检查平台人工制作的官方原文字幕
 2. 有官方字幕时运行`official-subtitle-prepare`，冻结官方原文正文和顺序，以逐事件时间作为可复核的初始轴
 3. 同一命令仍查询网易云前5个候选，按原文相似度、条数、重复顺序和整段相对时段生成`netease-match.tsv`，高置信中文只预填空白行
@@ -35,15 +37,15 @@
 1. 建立单支`workspace/mvs/<mv-id>/`工作区并取得片源
 2. 确认不存在人工制作的官方字幕
 3. 取得日中歌词并核对正文顺序、重复、改词和语气词；接受网易云无时间标签正文，不将其误判为空歌词，不伪造时间，也不因正确歌曲缺中文而采用其他歌曲
-4. 常用词由`references/common-readings.tsv`处理，逐曲例外只写稀疏`lyrics/pronunciation-overrides.tsv`
+4. 精修前由执行者分析整曲段落、重复乐句和演唱关系，写入`review/structure/整曲结构.txt`；常用词由`references/common-readings.tsv`处理，逐曲例外只写稀疏`lyrics/pronunciation-overrides.tsv`
 5. 运行`build-candidate`，自动完成真实doctor、无时间输入、最多12帧非阻塞画面抽样、15秒分离样本、完整人声、SOFA、AP/SP转换和结构验证
 6. `pronunciation-review.tsv`仍有真实疑点、人声分离失败或SOFA正文音素不一致时停止，修正后原命令续跑
 7. 候选固定写入`review/alignment/candidates/`，不生成硬字幕，不修改人工`master.ass`
 8. Whisper不带歌词提示、LRC时间、人工字幕时间或时间窗口运行，只用于MC、自然口语或明确实验
 9. `song.lab`已是无时间的最终日语音素序列，SOFA必须使用`NoneG2P`原样读取，不得再用词典G2P重新解析
-10. 首次ASR/SOFA对齐只允许使用音频事件限制搜索范围，不允许使用LRC、VTT或人工字幕时间替代本片定位；之后人工校准的代表段用于结构推广，不能丢弃后再独立处理
-11. 主线程按[完整代表段与结构推广](structure-timing.md)填写结构，先核实完整一番或二番，再校准并按4拍/8拍音频线索生成整曲`structure-candidate.srt`；原始机器候选继续保留，目标段使用自己的歌词与翻译
-12. 复对始终使用`review/preview/`中的完整原视频与同名SRT；逐行检查映射和局部差异，用户明确确认整曲候选后，才用`build-subtitle --candidate`建立`subtitle/master.ass`
+10. 首次ASR/SOFA对齐只允许使用音频事件限制搜索范围，不允许使用LRC、VTT或人工字幕时间替代本片定位；保留不可变初稿，后续用来独立交叉检查，不能用复制后的候选验证自身
+11. 按[歌曲结构与乐句复用](structure-timing.md)建立整曲完整分组及变体，默认reference=no；把每遍独立SOFA与可靠音频锚点交给现有编辑器并列查看和预览平均建议，保留自己的歌词、翻译及人工修改
+12. 默认按[编辑器交接](editor-handoff.md)向现有工具提供完整视频、同名校对ASS和波形，保存回读后检查整曲候选；用户明确确认后，才用`build-subtitle --candidate`建立`subtitle/master.ass`，不另加参考段审批
 13. 用户只确认候选时，建立并审定`master.ass`后进入正式样式预览并停下检查
 14. 用户确认候选并同时明确要求直接出片时，运行`finish`连续完成`build-subtitle`、`style`、`preview`、`render`和`validate`，不再增加第二次确认；真实异常仍立即停止
 
@@ -69,13 +71,20 @@ review/preview/
 ├── source.<源视频扩展名>
 ├── source.srt
 └── candidate-preview.md
-review/structure.tsv
+review/phrases.tsv
 review/structure/
+├── 整曲结构.txt
+├── source-events.tsv
 ├── reference.srt
 ├── structure-candidate.srt
 ├── usage.tsv
-├── review.md
-└── transfer.md
+├── crosscheck.tsv
+├── review.txt
+└── transfer.txt
+review/editor/candidate/
+├── source.ass
+├── source.<源视频扩展名>
+└── source.waveform.json
 ```
 
 `review/preview/`由候选复对和正式预览共用；候选阶段的SRT仍是待审字幕，不等于审定`master.ass`。进入正式预览后，同一个视频加载同名ASS，候选SRT改名保留，不再复制视频
@@ -128,13 +137,15 @@ Whisper不接收歌词提示、LRC时间、人工字幕时间或时间窗口。S
 
 ```powershell
 python -B $pipeline alignment-validate --mv-dir $mvDir
-# 主线程先按references/structure-timing.md填写结构并校准完整代表段
+# 主线程核对完整重复分组及变体，默认不选择单一参考，导出原始SOFA与音频锚点
 python -B $pipeline structure-prepare --mv-dir $mvDir --candidate "$mvDir\review\alignment\candidates\sofa-only.srt"
+python -B $pipeline structure-audio --mv-dir $mvDir
 python -B $pipeline structure-propose --mv-dir $mvDir
+python -B $pipeline structure-editor-export --mv-dir $mvDir --target candidate
 # 用户明确确认整曲结构候选后才执行
 python -B $pipeline build-subtitle --mv-dir $mvDir --candidate "$mvDir\review\structure\structure-candidate.srt"
 ```
 
-`alignment-validate`检查候选隔离、结构、三路字段和人工`master.ass`保护基线。官方字幕候选由`official-subtitle-build`检查原文正文和顺序不变、修订时间合法及中文齐全。候选阶段的必要预览固定为`review/preview/`中的完整源视频与同名候选SRT，不要求用户跨目录寻找或手工指定字幕。先把该配对、可编辑SRT和必要对比表交给用户人工复对，只有用户明确选择当前候选后才运行`build-subtitle`
+`alignment-validate`检查候选隔离、结构、三路字段和人工`master.ass`保护基线。官方字幕候选由`official-subtitle-build`检查原文正文和顺序不变、修订时间合法及中文齐全。初稿保留`review/preview/`中的完整源视频与同名候选SRT；乐句校对默认交付`review/editor/candidate/`中的原生校对ASS、同名完整视频和波形，视频通过硬链接复用。具体导入和回灌见[编辑器对接](editor-handoff.md)，只有用户明确选择当前整曲候选后才运行`build-subtitle`
 
 `build-subtitle`接受固定初稿候选目录和`review/structure/structure-candidate.srt`。机器歌曲已进入结构校准流程时，只允许采用当前有效的整曲结构候选，并回读参考段、结构及逐行覆盖记录；`subtitle/master.ass`不存在时才建立人工审定入口，存在时拒绝覆盖，后续修改必须直接人工审阅

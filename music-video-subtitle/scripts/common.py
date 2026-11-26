@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-VERSION = "2.19.2"
+VERSION = "2.21.0"
 MP4_COPY_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 
@@ -96,6 +97,24 @@ def ensure_workspace(mv_dir: Path) -> Path:
     for relative in ("source", "lyrics", "subtitle", "work", "review", "output"):
         (resolved / relative).mkdir(exist_ok=True)
     return resolved
+
+
+def delivery_output(mv_dir: Path) -> Path:
+    """One directory for every final asset; keep unconfigured existing projects usable."""
+    mv_dir = mv_dir.resolve()
+    local = mv_dir / "output"
+    config = next((p / ".subtitle-render.json" for p in (mv_dir, *mv_dir.parents)
+                   if (p / ".subtitle-render.json").is_file()), None)
+    if config is None:
+        return local
+    data = json.loads(config.read_text(encoding="utf-8-sig"))
+    root = data.get("output_root")
+    if not isinstance(root, str) or not root.strip() or not Path(root).is_absolute():
+        raise ValueError("output_root必须是已确认的绝对路径")
+    destination = (Path(root) / mv_dir.name).resolve()
+    if destination != local and local.is_dir() and any(local.iterdir()):
+        raise ValueError("工作区output已有成品，先将整套交付统一到指定目录，禁止分散续写")
+    return destination
 
 
 def write_text(path: Path, content: str) -> None:

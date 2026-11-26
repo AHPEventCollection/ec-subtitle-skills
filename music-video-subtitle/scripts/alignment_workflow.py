@@ -552,6 +552,8 @@ def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
             ]
         ),
     )
+    from repeat_evidence import record_raw_sofa
+    record_raw_sofa(mv_dir, candidate, htk_path, text_only)
     return candidate
 
 

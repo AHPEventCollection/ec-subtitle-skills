@@ -169,7 +169,7 @@ class SongCandidateTests(unittest.TestCase):
 
             self.assertIn("-frames:v", captured)
             self.assertIn("12", captured)
-            self.assertIn("不因本项暂停", report.read_text(encoding="utf-8"))
+            self.assertIn("前置检查", report.read_text(encoding="utf-8"))
 
     def test_fresh_requires_nonempty_output_newer_than_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

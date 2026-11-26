@@ -4,6 +4,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,28 @@ from gpu_queue import run_queued
 
 ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
 CONFIG_NAME = ".subtitle-render.json"
+
+
+def stage_final_assets(concert_dir: Path, destination: Path, *subtitles: Path) -> None:
+    """Put final subtitles and already prepared delivery assets beside the video."""
+    prepared = concert_dir / "output" / "交付"
+    sources = list(subtitles)
+    if prepared.is_dir():
+        sources.extend(p for p in prepared.iterdir() if p.is_file())
+    targets = {}
+    for source in sources:
+        target = destination.parent / source.name
+        if source.resolve() == target.resolve():
+            continue
+        if target == destination or target in targets:
+            raise ValueError(f"成品文件名冲突：{target}")
+        if target.exists() and target.read_bytes() != source.read_bytes():
+            raise FileExistsError(f"成品已有人工或不同版本内容，拒绝覆盖：{target}")
+        targets[target] = source
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for target, source in targets.items():
+        if not target.exists():
+            shutil.copy2(source, target)
 
 
 def encoder_arguments(encoder: str, quality: int = 18, cpu_preset: str = "medium") -> list[str]:

@@ -22,7 +22,7 @@
 
 ## 证据
 
-每次运行更新`review/source-acquisition.json`，至少记录运行时根、Python、FFmpeg、ffprobe、全局入口命令、请求及实际认证、返回码、耗时、错误分类、输出尾部和最终选择
+每次运行更新`review/source-acquisition.json`，至少记录运行时根、Python、FFmpeg、ffprobe、全局入口命令、请求及实际认证、返回码、错误分类、输出尾部和最终选择
 
 `source/source.md`只记录最终成功策略。证据文件是取源审计，不是工作流状态，也不得包含Cookie、PO Token或账户信息
 

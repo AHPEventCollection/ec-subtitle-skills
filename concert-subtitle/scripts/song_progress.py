@@ -529,7 +529,7 @@ def render_final_video(
     from gpu_queue import run_queued
     from render_policy import (
         default_destination, size_budget, queue_directory,
-        select_encoder, verify_encoded_media,
+        select_encoder, verify_encoded_media, stage_final_assets,
     )
 
     concert_dir = concert_dir.resolve()
@@ -607,6 +607,7 @@ def render_final_video(
         verify_options = {"expected_duration": output_duration(manifest)} if mapping else {}
         media = verify_encoded_media(ffmpeg, destination, source=source, **verify_options)
         ensure_current()
+        stage_final_assets(concert_dir, destination, caption_ass, progress_ass)
         receipt.update(status="completed", output_sha256=file_sha256(destination),
                        output_size=destination.stat().st_size,
                        duration_seconds=float(media["format"]["duration"]),

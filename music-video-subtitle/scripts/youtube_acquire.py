@@ -140,7 +140,6 @@ def _run_download(
 ) -> subprocess.CompletedProcess[str]:
     deadline = time.monotonic() + 600
     while True:
-        started = time.monotonic()
         completed = _stream_download(command, env)
         payload = _parse_global_payload(completed.stdout)
         if payload.get("status") != "video-not-ready" or time.monotonic() >= deadline:
@@ -148,7 +147,6 @@ def _run_download(
         audit["attempts"].append({
             "strategy": "ytdlp-global-auto-vod-wait",
             "returncode": completed.returncode,
-            "duration_seconds": round(time.monotonic() - started, 3),
             "error_class": "video-not-ready",
             "authentication": payload.get("authentication"),
             "output_tail": _tail(completed.stdout),
@@ -200,12 +198,10 @@ def _compatible_audio(
     supplement = [arg for arg in supplement if arg != "--write-thumbnail"]
     supplement[supplement.index("--container") + 1] = "mp4"
     supplement[supplement.index("--output") + 1] = str(audio_dir / "source.%(ext)s")
-    started = time.monotonic()
     completed = _run_download(supplement, env=env, audit=audit, evidence=evidence)
     result = _parse_global_payload(completed.stdout)
     audit["attempts"].append({
         "strategy": "ytdlp-global-compatible-audio", "returncode": completed.returncode,
-        "duration_seconds": round(time.monotonic() - started, 3),
         "output_tail": _tail(completed.stdout),
     })
     audit["audio_compatibility"] = {"action": "official-audio-remux", "original": str(original)}
@@ -321,7 +317,6 @@ def acquire_source(
     success = False
     try:
         for strategy, strategy_args in [("ytdlp-global-auto", [])]:
-            started = time.monotonic()
             command = [*base_command, *strategy_args]
             completed = _run_download(
                 command,
@@ -336,7 +331,6 @@ def acquire_source(
                 {
                     "strategy": strategy,
                     "returncode": completed.returncode,
-                    "duration_seconds": round(time.monotonic() - started, 3),
                     "error_class": classification,
                     "subtitle_error": subtitle_error,
                     "authentication": global_payload.get("authentication"),
@@ -352,7 +346,6 @@ def acquire_source(
                     shutil.rmtree(staging)
                     staging.mkdir(parents=True)
                     selected_strategy = f"{strategy}-media-only"
-                    started = time.monotonic()
                     command = _without_subtitle_download(command)
                     completed = _run_download(
                         command,
@@ -370,7 +363,6 @@ def acquire_source(
                         {
                             "strategy": selected_strategy,
                             "returncode": completed.returncode,
-                            "duration_seconds": round(time.monotonic() - started, 3),
                             "error_class": classification,
                             "subtitle_error": None,
                             "authentication": global_payload.get("authentication"),

@@ -14,7 +14,7 @@ class PublishPreflightTests(unittest.TestCase):
         chapters = "00:00 开场\n01:20 演唱\n03:45 结束"
         body = ("人工正文\n中文歌词来源：网易云音乐\n使用模型：测试模型（校对）"
                 "\nToken用量：12000\n制作耗时：4分钟"
-                "\n使用技能：ec-subtitle-skills")
+                "\n使用技能：music-video-subtitle v2.20")
         for platform in ("微博", "小红书", "B站"):
             with self.subTest(platform=platform):
                 post = parse_copy(f"## {platform}\n标题：标题\n\n{body}\n\n标签：音乐"
