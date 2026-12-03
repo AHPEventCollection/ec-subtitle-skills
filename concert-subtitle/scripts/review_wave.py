@@ -6,9 +6,24 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 from common import file_sha256
+
+
+def write_waveform(path: Path, data: dict) -> None:
+    """Exclusive creation works on filesystems/sandboxes without hard links."""
+    encoded = json.dumps(data, separators=(",", ":"))
+    try:
+        handle = path.open("x", encoding="utf-8")
+    except FileExistsError:
+        if json.loads(path.read_text(encoding="utf-8-sig")) != data:
+            raise FileExistsError(f"现有波形不同，保留文件：{path}") from None
+        return
+    with handle:
+        handle.write(encoded)
+        handle.flush()
+    if json.loads(path.read_text(encoding="utf-8-sig")) != data:
+        raise ValueError(f"波形写入后回读不一致：{path}")
 
 
 def waveform(video, path, ffmpeg, previous):
@@ -42,14 +57,5 @@ def waveform(video, path, ffmpeg, previous):
             raise ValueError("波形音轨解码失败")
     maximum = max(peaks) or 1
     data = {"duration": duration, "peaks": [round(x / maximum, 4) for x in peaks]}
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
-        name = Path(tmp.name)
-    try:
-        name.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-        if not path.exists():
-            os.link(name, path)
-        if json.loads(path.read_text(encoding="utf-8-sig")) != data:
-            raise FileExistsError(f"现有波形不同，保留文件：{path}")
-    finally:
-        name.unlink(missing_ok=True)
+    write_waveform(path, data)
     return {"waveform": str(path), "waveform_sha256": file_sha256(path), "wave_media_sha256": video_hash}

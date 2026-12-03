@@ -33,6 +33,7 @@ python scripts/song_sofa.py batch --concert-dir "<concert-dir>" --readings "<读
 - 人声分离复用：同一音频、同一区间与同一模型已有成功的分离结果且文件哈希未变时直接复用，回执记录复用来源；`--no-reuse-separation`强制重做
 - 气声检测档位：默认`ladder`先用`LoudnessSpectralcentroidAPDetector`，实际输出未通过核验时只换为不检测气声再试一次；每次尝试及拒绝原因写入`attempts.json`与回执，被拒绝的输出留在原处，绝不当作成功结果。`--ap-detector default|none`固定单一档位。降级只改变气声检测，不改变唱词、音频或区间
 - 异常长短句：回执的`timing_anomalies`列出长于12秒或短于0.3秒的句子。技术核验通过不代表这些声学边界正确，采用前必须逐条处理
+- 长静音复核读取本次BS-RoFormer分离的`vocals.wav`，按20毫秒采样块计算RMS。低于或等于−45dBFS并连续至少1.5秒时计为长静音，歌词首尾伸入该区超过0.8秒或整句跨过该区时，在回执`silence_overlap_anomalies`列出事件、静音区间、交叠时长和类型。`silence_scan`区分实际扫描与读取失败，诊断只供人工复核
 
 `adopt`只向未批准的内部草稿采用时间，严格匹配全部歌词ID、正文和顺序，先保存events/report原件；中文和演唱归属不变，状态转为stale，不自动批准。已有人工回灌记录或已批准结果拒绝自动采用，不能为让工具通过而删除这些记录
 
@@ -42,6 +43,8 @@ python scripts/song_sofa.py batch --concert-dir "<concert-dir>" --readings "<读
 
 - 工作包、当前音频与歌词、音素输入、执行回执、原始HTK和逐句结果的哈希必须一致
 - 原始音素必须完整匹配本场唱词，顺序正确、正时长、不重叠、不越界；逐句时间由对应首尾音素重新计算
+- 新回执把`line_phones.json`的哈希纳入核验。回读由HTK重新构造侧车，逐句核对ID、正文、音素数量、标签顺序、原始100纳秒刻度以及与`aligned.json`完全一致的毫秒首尾。旧版回执沿用原始HTK和逐句结果核验
+- 需要用音素辅助拆句时，从本Skill的`sofa_phone_evidence.py`调用`split_phone_line(line, phone_cuts, char_cuts)`。切点为句内从0计数的边界偏移，字符偏移由编辑者提供与音素的对应关系。可只提供音素切点以取得时间和音素分组。返回正时长、零重叠的候选子句，供编辑时参考
 - 当前交付事件的歌词ID、正文、数量、顺序和起止必须与上述结果一致，不能SOFA跑过以后又用Whisper轴
 - 导出前还重新执行歌曲技术gate，导出后回读实际ASS与预期内容、起止一致，编码期间输入变化也会拒绝成功回执
 

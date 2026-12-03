@@ -23,7 +23,14 @@ from common import (
     write_json,
 )
 from merge_concert_subtitles import render_ass, subtitle_positions
-from preview_encoding import PREVIEW_PROFILE, PREVIEW_SCALE, preview_encoding_args
+from preview_encoding import (
+    PREVIEW_ENCODERS,
+    PREVIEW_PROFILE,
+    PREVIEW_SCALE,
+    preview_encoding_args,
+    run_preview_command,
+    select_preview_encoder,
+)
 from edit_timeline import concat_filter, edit_map, map_captions, output_duration
 from review_wave import waveform
 
@@ -37,52 +44,70 @@ def render_review_video(
     ffmpeg: Path,
     mapping: list[dict[str, float]] | None = None,
     whole: bool = False,
+    encoder: str = "libx264",
+    allow_cpu_fallback: bool = False,
+    concert_dir: Path | None = None,
+    task_id: str = "preview-encode",
 ) -> dict[str, Any]:
     if start < 0 or end <= start:
         raise ValueError("审查片段必须使用非负起点和正时长")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        str(ffmpeg),
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        f"{start:.3f}",
-        "-t",
-        f"{end - start:.3f}",
-        "-i",
-        str(source),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-sn",
-        "-dn",
-        "-vf",
-        f"{PREVIEW_SCALE},setpts=PTS-STARTPTS",
-        "-af",
-        "asetpts=PTS-STARTPTS",
-        *preview_encoding_args(),
-        "-movflags",
-        "+faststart",
-        str(output_path),
-    ]
-    if whole and not mapping:
-        # Keep both tracks on one clock; resetting each stream loses the opening delay.
-        command = [str(ffmpeg), "-nostdin", "-v", "error", "-n", "-copyts", "-start_at_zero",
-                   "-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-vf", PREVIEW_SCALE,
-                   *preview_encoding_args(), "-movflags", "+faststart", str(output_path)]
-    if mapping:
-        command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
-                   "-i", str(source), "-filter_complex",
-                   concat_filter(mapping) + f";[editv]{PREVIEW_SCALE}[preview]",
-                   "-map", "[preview]", "-map", "[edita]", *preview_encoding_args(),
-                   "-movflags", "+faststart", str(output_path)]
+
+    def _build_command(enc: str) -> list[str]:
+        encode_args = preview_encoding_args(enc)
+        if mapping:
+            return [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
+                    "-i", str(source), "-filter_complex",
+                    concat_filter(mapping) + f";[editv]{PREVIEW_SCALE}[preview]",
+                    "-map", "[preview]", "-map", "[edita]", *encode_args,
+                    "-movflags", "+faststart", str(output_path)]
+        if whole:
+            # Keep both tracks on one clock; resetting each stream loses the opening delay.
+            return [str(ffmpeg), "-nostdin", "-v", "error", "-n", "-copyts", "-start_at_zero",
+                    "-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-vf", PREVIEW_SCALE,
+                    *encode_args, "-movflags", "+faststart", str(output_path)]
+        return [
+            str(ffmpeg),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{end - start:.3f}",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-sn",
+            "-dn",
+            "-vf",
+            f"{PREVIEW_SCALE},setpts=PTS-STARTPTS",
+            "-af",
+            "asetpts=PTS-STARTPTS",
+            *encode_args,
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
     started_at = datetime.now(timezone.utc).isoformat()
     clock = time.monotonic()
-    subprocess.run(command, check=True)
+    used_encoder = encoder
+    try:
+        run_preview_command(_build_command(used_encoder), encoder=used_encoder,
+                            concert_dir=concert_dir, task_id=task_id)
+    except subprocess.CalledProcessError:
+        if not (allow_cpu_fallback and used_encoder != "libx264"):
+            raise
+        output_path.unlink(missing_ok=True)
+        used_encoder = "libx264"
+        run_preview_command(_build_command(used_encoder), encoder=used_encoder,
+                            concert_dir=concert_dir, task_id=task_id)
     if whole and not mapping:
         import json
         from render_policy import check_origin
@@ -92,7 +117,7 @@ def render_review_video(
                               "stream=codec_type,start_time", "-of", "json", str(path)]))["streams"]
         check_origin(streams(source), streams(output_path))
     return {"started_at": started_at, "finished_at": datetime.now(timezone.utc).isoformat(),
-            "encoding_seconds": time.monotonic() - clock}
+            "encoding_seconds": time.monotonic() - clock, "encoder": used_encoder}
 
 
 def _window_events(
@@ -211,6 +236,7 @@ def build_draft_clips(
     section_ids: set[str] | None = None,
     ffmpeg_value: str | None = None,
     output_dir: Path | None = None,
+    encoder: str = "auto",
 ) -> list[dict[str, Any]]:
     """Let a person look at unfinished work without pretending it passed anything.
 
@@ -226,6 +252,7 @@ def build_draft_clips(
     receipt_path = concert_dir / "run" / "evidence" / "draft-review.json"
     previous = read_json(receipt_path).get("sections", {}) if receipt_path.is_file() else {}
     records, summaries = dict(previous), []
+    selected_encoder: str | None = None
     report = ["草稿检查材料：未通过门禁的内容原样列在下面，不能当作正式检查稿、批准依据或成片来源", ""]
     for section in manifest["sections"]:
         if section_ids and section["id"] not in section_ids:
@@ -249,7 +276,13 @@ def build_draft_clips(
                 and old.get("video_sha256") == file_sha256(video)):
             if video.exists():
                 raise FileExistsError(f"已有视频与本轮记录不匹配，保留文件：{video}；请指定新的--output-dir")
-            render_review_video(source=source, output_path=video, start=start, end=end, ffmpeg=ffmpeg)
+            if selected_encoder is None:
+                selected_encoder, _ = select_preview_encoder(ffmpeg, concert_dir=concert_dir, requested=encoder)
+            render_review_video(
+                source=source, output_path=video, start=start, end=end, ffmpeg=ffmpeg,
+                encoder=selected_encoder, allow_cpu_fallback=encoder == "auto",
+                concert_dir=concert_dir, task_id=f"preview-draft-{section['id']}",
+            )
         subtitle_sha = old.get("subtitle_sha256")
         if subtitle.exists() and subtitle_sha != file_sha256(subtitle):
             # Keep the generated hash so status can keep reporting the edit
@@ -297,6 +330,7 @@ def build_review_clips(
     section_ids: set[str] | None = None,
     ffmpeg_value: str | None = None,
     output_dir: Path | None = None,
+    encoder: str = "auto",
 ) -> list[dict[str, Any]]:
     concert_dir = concert_dir.resolve()
     manifest = load_manifest(concert_dir)
@@ -320,6 +354,7 @@ def build_review_clips(
         raise ValueError("本轮检查稿须集中在同一目录；保留人工稿，另开完整轮次才能更换位置")
     review_root.mkdir(parents=True, exist_ok=True)
     summaries = []
+    selected_encoder: str | None = None
 
     for section in manifest["sections"]:
         if section_ids and section["id"] not in section_ids:
@@ -374,12 +409,18 @@ def build_review_clips(
         )
         timing = receipt.get("encoding", {}) if reuse_video else {}
         if not reuse_video:
+            if selected_encoder is None:
+                selected_encoder, _ = select_preview_encoder(ffmpeg, concert_dir=concert_dir, requested=encoder)
             timing = render_review_video(
                 source=source,
                 output_path=output_path,
                 start=start,
                 end=end,
                 ffmpeg=ffmpeg,
+                encoder=selected_encoder,
+                allow_cpu_fallback=encoder == "auto",
+                concert_dir=concert_dir,
+                task_id=f"preview-section-{section['id']}",
             ) or {}
         summaries.append(
             {
@@ -412,6 +453,7 @@ def build_review_clips(
 def build_source_preview(
     concert_dir: Path, output_dir: Path | None = None, *,
     lightweight_video: bool = False, ffmpeg_value: str | None = None, draft: bool = False,
+    encoder: str = "auto",
 ) -> Path:
     """Export available events in source time without approval or formal merge writes."""
     concert_dir = concert_dir.resolve()
@@ -499,8 +541,14 @@ def build_source_preview(
         timing = receipt.get("encoding", {}) if reuse else {}
         if not reuse:
             options = {"mapping": mapping} if mapping else {}
-            timing = render_review_video(source=source, output_path=video, start=0, end=duration,
-                                         ffmpeg=resolve_binary("ffmpeg", ffmpeg_value), whole=True, **options) or {}
+            ffmpeg_bin = resolve_binary("ffmpeg", ffmpeg_value)
+            chosen, _ = select_preview_encoder(ffmpeg_bin, concert_dir=concert_dir, requested=encoder)
+            timing = render_review_video(
+                source=source, output_path=video, start=0, end=duration,
+                ffmpeg=ffmpeg_bin, whole=True, encoder=chosen,
+                allow_cpu_fallback=encoder == "auto",
+                concert_dir=concert_dir, task_id="preview-full-concert", **options,
+            ) or {}
         video_record = {"video": str(video), "video_sha256": file_sha256(video),
                         "media_contract": contract, "encoding": timing}
     video_record.update(waveform(video, root / (video.stem + ".waveform.json"),
@@ -539,6 +587,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ffmpeg")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--mode", choices=("sections", "source", "preview"), default="sections")
+    parser.add_argument("--encoder", choices=PREVIEW_ENCODERS, default="auto",
+                        help="预览编码器选择，默认auto优先探测硬件编码并自动回退CPU")
     parser.add_argument("--draft", action="store_true",
                         help="门禁未过也导出到待检查/草稿，并列出每段未过原因；不能用于批准或成片")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -553,11 +603,11 @@ def main() -> int:
             raise ValueError("整场候选模式不接受--section")
         print(build_source_preview(args.concert_dir, args.output_dir,
                                    lightweight_video=args.mode == "preview", ffmpeg_value=args.ffmpeg,
-                                   draft=args.draft))
+                                   draft=args.draft, encoder=args.encoder))
         return 0
     if args.draft:
         for summary in build_draft_clips(args.concert_dir, set(args.sections or []),
-                                         args.ffmpeg, args.output_dir):
+                                         args.ffmpeg, args.output_dir, encoder=args.encoder):
             print(f"{summary['section_id']}: draft hard_failures={summary['hard_failure_count']}")
         return 0
     summaries = build_review_clips(
@@ -565,6 +615,7 @@ def main() -> int:
         set(args.sections or []),
         args.ffmpeg,
         args.output_dir,
+        encoder=args.encoder,
     )
     for summary in summaries:
         print(f"{summary['section_id']}: clips={summary['clip_count']}")

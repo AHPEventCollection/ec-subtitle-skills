@@ -27,6 +27,7 @@
 |`coverage`|分别填写`agent`、`render`、`human`、`tokens`的`complete`、`partial`或`unavailable`；未填默认partial，确认未发生某类工作才可complete且空列表|
 |`usage`|每次最终调用的`response_id`或`request_id`、`provider`、`source`及`usage.input_tokens/output_tokens`|
 |`gaps`|具体缺口文字数组|
+|`zero_work_evidence`|确认某类工作未发生时，以`agent`、`render`、`human`或`tokens`为键记录依据；空记录却标complete且无此依据时自动降为partial，不能用“已包含在Agent里”替代压制记录|
 
 ```powershell
 python scripts/production_stats.py --input "<concert-dir>/run/evidence/production-input.json" --report "<concert-dir>/run/evidence/制作统计.txt"
@@ -34,6 +35,16 @@ python scripts/production_stats.py --input "<concert-dir>/run/evidence/productio
 
 可选`--evidence`保存计算区间底稿。已有明确任务日志时，可用重复的`--rollout "<selected.jsonl>"`并同时指定`--start`和`--end`读取限定时间窗的执行回合及Token；不得扫描整个账号或把整段历史混进本期。日志缺少起止点保留缺口，跨任务复用的回合先剔除无关范围
 
+反重力使用指定会话的`.system_generated/logs/transcript.jsonl`，通过`--antigravity <会话ID> <日志路径>`读取，可重复指定本期实际参与的会话；不依赖ChatGPT记忆或扫描其他会话。输入口径必须按导出格式选择`--antigravity-input-mode uncached`或`total`，前者把原始`input_tokens`与`cache_read_tokens`相加，后者输入已含缓存、不再加。缺少输出或所需缓存字段保留缺口，按会话与调用ID或稳定步骤编号去重
+
+原始日志只有`created_at`时无法确定执行结束，不用用户输入到最后回复的自然经过时间或相邻步骤间隔猜工作时长。日志若有明确`started_at/finished_at`则按时间窗读取；缺少时保留部分状态，使用本期实际执行回执补充已知区间，仍不冒充已恢复全部Agent工作
+
+```powershell
+python scripts/production_stats.py --input "<工程>/production-input.json" --antigravity "<会话ID>" "<日志>/transcript.jsonl" --antigravity-input-mode uncached --start "<含时区起点>" --end "<含时区截止>" --execution-record agent "<选定GPU运行回执.json>" --execution-record render "<选定压制回执.json>" --report "<工程>/制作统计.txt" --evidence "<工程>/production-stats.json"
+```
+
+`--execution-record`逐份选择，`agent`读取实际执行起止，`render`只接受带`encoding_seconds`的实际编码回执或预览回执内的`encoding`对象，排除排队和编码后检查。同一编码同时包含于Agent和压制记录时由并集去重，不能因此省掉压制区间。人工记录仍需真实修改来源与哈希，不自动把文件mtime标为人工编辑
+
 Token取每个真实调用的输入加输出，按provider和调用ID去重；只提供最终usage，同一调用不同最终值报冲突。缓存输入与推理输出已包含在总项时不再加，真实重试另计；缺失值不补0，不用费用倒推Token
 
-输出TXT是工程核算记录，保留精确Token、已记录部分与完整范围的区别，不直接粘贴进公开正文。模型、Token、耗时和技能按[多平台文案](publicity-workflow.md)合为一个自然段，中文歌词来源、视频来源依次在下方各占一行。模型使用实际完整名称与版本，Token用万／亿简写，耗时按整分钟四舍五入；不追加“已记录部分”等范围括号。详细区间、重叠、覆盖状态和缺口只留工程记录，内部部分统计仍保持部分状态，不因公开省略括号改为完整，不自动改写历史稿件
+输出TXT是工程核算记录，保留精确Token、已记录部分与完整范围的区别，不直接粘贴进公开正文。模型、Token、耗时和技能按[多平台文案](publicity-workflow.md)合为一个自然段，中文歌词来源、视频来源依次在下方各占一行。模型使用经记录核实的公开名称与版本，完整内部标识、推理档位及工具分工留工程；Token用万／亿简写，耗时按整分钟四舍五入。详细区间、重叠、覆盖状态和缺口只留工程记录，内部部分统计仍保持部分状态，不自动改写历史稿件

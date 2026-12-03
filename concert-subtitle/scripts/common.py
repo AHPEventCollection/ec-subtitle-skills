@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-VERSION = "0.24.0"
+VERSION = "0.26.0"
 SCHEMA_VERSION = "0.1.0"
 SECTION_TYPES = ("song", "mc", "medley")
 # Anything outside the sections must be named, not left as an unexplained hole

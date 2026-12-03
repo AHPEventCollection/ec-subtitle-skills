@@ -2,6 +2,7 @@ import copy
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from build_review_clips import build_review_clips, build_source_preview, readback_ass  # noqa: E402
 from common import file_sha256, load_events, package_input_hash, read_json, write_json  # noqa: E402
 from song_sofa import accept_retime, adopt, read_alignment, require_song_sofa, rows_from_plan  # noqa: E402
+from song_sofa import SCHEMA, artifact, read_alignment_evidence  # noqa: E402
+from sofa_phone_evidence import diagnose_silence, split_phone_line  # noqa: E402
 from merge_concert_subtitles import render_ass  # noqa: E402
 from test_skill import write_valid_song  # noqa: E402
 from validate_section import validate_section  # noqa: E402
@@ -96,6 +99,68 @@ class SofaContractTests(unittest.TestCase):
                 read_alignment(target, rows, 20)
         with self.assertRaises(ValueError):
             rows_from_plan({"lines": [dict(rows[0], start=1)]})
+
+    def test_line_phones_match_htk_and_split_at_real_boundary(self):
+        raw = self.root / "phones.lab"
+        raw.write_text("1000123 3000123 a\n3000123 3100123 AP\n3100123 6000123 i\n", encoding="utf-8")
+        rows = [{"id": "lyric_1", "source_text": "あい", "phones": ["a", "i"]}]
+        aligned, sidecar = read_alignment_evidence(raw, rows, 2)
+        line = sidecar["lines"][0]
+        self.assertEqual(2, sidecar["phone_count"])
+        self.assertEqual(["a", "i"], [p["phone"] for p in line["phones"]])
+        self.assertEqual((1000123, 6000123), (line["phones"][0]["htk_start"], line["phones"][-1]["htk_end"]))
+        self.assertEqual((aligned[0]["start"], aligned[0]["end"]), (line["start"], line["end"]))
+        original = copy.deepcopy(line)
+        parts = split_phone_line(line, [1], [1])
+        self.assertEqual([("あ", 0.1, 0.3), ("い", 0.31, 0.6)],
+                         [(p["source_text"], p["start"], p["end"]) for p in parts])
+        self.assertEqual(line, original)
+        with self.assertRaises(ValueError):
+            split_phone_line(line, [1], [2])
+
+    def test_new_receipt_requires_sidecar_and_verifies_it_against_raw(self):
+        report_path = self.section / "report.json"
+        report = read_json(report_path)
+        receipt_path = self.section / report["sofa_alignment"]["path"]
+        receipt = read_json(receipt_path)
+        plan = read_json(self.section / receipt["files"]["plan"]["path"])
+        raw = self.section / receipt["files"]["htk"]["path"]
+        _, sidecar = read_alignment_evidence(raw, plan["lines"], 20)
+        target = receipt_path.with_name("line_phones.json")
+        receipt["schema"] = SCHEMA
+
+        def bind_receipt():
+            write_json(receipt_path, receipt)
+            report["sofa_alignment"] = artifact(receipt_path, self.section)
+            write_json(report_path, report)
+
+        bind_receipt()
+        with self.assertRaisesRegex(ValueError, "材料不完整"):
+            require_song_sofa(self.section)
+        write_json(target, sidecar)
+        receipt["files"]["line_phones"] = artifact(target, self.section)
+        bind_receipt()
+        require_song_sofa(self.section)
+        sidecar["lines"][0]["phones"][0]["phone"] = "i"
+        write_json(target, sidecar)
+        receipt["files"]["line_phones"] = artifact(target, self.section)
+        bind_receipt()
+        with self.assertRaisesRegex(ValueError, "句内音素侧车.*不一致"):
+            require_song_sofa(self.section)
+
+    def test_vocal_silence_detects_leading_trailing_and_internal_overlaps(self):
+        vocals = self.root / "vocals.wav"
+        voiced, quiet = b"\x00\x20" * 1000, b"\x00\x00" * 1000
+        with wave.open(str(vocals), "wb") as wav:
+            wav.setparams((1, 2, 1000, 0, "NONE", "not compressed"))
+            wav.writeframes(quiet * 2 + voiced * 2 + quiet * 2 + voiced * 2 + quiet * 2)
+        scan, flags = diagnose_silence(vocals, [
+            {"id": "tight", "start": 1.95, "end": 4.05}, {"id": "lead", "start": 1.0, "end": 3.0},
+            {"id": "tail", "start": 7.0, "end": 9.0}, {"id": "middle", "start": 3.0, "end": 7.0},
+        ])
+        self.assertEqual({"status": "checked", "long_silence_count": 3}, scan)
+        self.assertEqual({"lead": ["start_in_silence"], "tail": ["end_in_silence"],
+                          "middle": ["internal_silence"]}, {flag["id"]: flag["kinds"] for flag in flags})
 
     def test_old_pass_and_approval_cannot_hide_missing_sofa(self):
         validate_section(self.section)

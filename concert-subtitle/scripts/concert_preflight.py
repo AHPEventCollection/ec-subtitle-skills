@@ -5,7 +5,12 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
-from preview_encoding import PREVIEW_SCALE, preview_encoding_args
+from preview_encoding import (
+    PREVIEW_SCALE,
+    preview_encoding_args,
+    run_preview_command,
+    select_preview_encoder,
+)
 
 from common import (
     SCHEMA_VERSION,
@@ -187,10 +192,18 @@ def assess_source_seek(
     }
 
 
-def transcode_preview_proxy(ffmpeg: Path, source: Path, output_path: Path) -> None:
+def transcode_preview_proxy(
+    ffmpeg: Path,
+    source: Path,
+    output_path: Path,
+    *,
+    concert_dir: Path | None = None,
+    encoder: str = "auto",
+) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.stem}.partial{output_path.suffix}")
     temporary.unlink(missing_ok=True)
+    chosen, _ = select_preview_encoder(ffmpeg, concert_dir=concert_dir, requested=encoder)
     command = [
         str(ffmpeg),
         "-nostdin",
@@ -210,13 +223,13 @@ def transcode_preview_proxy(ffmpeg: Path, source: Path, output_path: Path) -> No
         "-dn",
         "-vf",
         PREVIEW_SCALE,
-        *preview_encoding_args(),
+        *preview_encoding_args(chosen),
         "-movflags",
         "+faststart",
         str(temporary),
     ]
     try:
-        subprocess.run(command, check=True)
+        run_preview_command(command, encoder=chosen, concert_dir=concert_dir, task_id="preview-proxy-encode")
         temporary.replace(output_path)
     except Exception:
         temporary.unlink(missing_ok=True)

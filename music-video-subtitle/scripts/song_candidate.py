@@ -350,7 +350,7 @@ def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
     preflight_alignment(mv_dir, "sofa", state["executables"]["ffprobe"])
     htk = _prepare_sofa(mv_dir, vocals, root, manifest)
     candidate = build_sofa_candidate(mv_dir, htk)
-    validate_alignment_candidates(mv_dir, "sofa")
+    candidate_check = validate_alignment_candidates(mv_dir, "sofa")
     from structure_review import start_structure_review
     structure_instructions = start_structure_review(mv_dir, candidate)
     preview_video, preview_subtitle, candidate_preview = _prepare_candidate_preview(
@@ -368,6 +368,8 @@ def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
                 f"- SOFA输出　{htk}",
                 f"- 画面文字抽样　{visual_audit}",
                 f"- 字幕候选　{candidate}",
+                f"- 句内音素侧车　{candidate_check.with_name('sofa-line-phones.json')}",
+                f"- 候选结构与静音复核　{candidate_check}",
                 f"- 候选复对片源　{preview_video}",
                 f"- 候选复对字幕　{preview_subtitle}",
                 f"- 候选复对说明　{candidate_preview}",

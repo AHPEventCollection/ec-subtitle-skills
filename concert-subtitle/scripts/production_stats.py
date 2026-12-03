@@ -153,6 +153,85 @@ def rollout_records(path: Path, start: str, end: str) -> dict[str, Any]:
     return {"agent_intervals": intervals, "usage": usage, "gaps": gaps}
 
 
+def antigravity_records(path: Path, conversation_id: str, start: str, end: str,
+                        input_mode: str) -> dict[str, Any]:
+    """Read one selected Antigravity transcript without guessing step durations."""
+    lower, upper = timestamp(start), timestamp(end)
+    if upper <= lower or not conversation_id or input_mode not in {"uncached", "total"}:
+        raise ValueError("反重力记录需要会话ID、正向时间窗和明确的缓存输入口径")
+    intervals, usage, gaps = [], [], []
+    incomplete = set()
+    found = False
+    with path.open(encoding="utf-8-sig") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("type") not in {"USER_INPUT", "PLANNER_RESPONSE", "TOOL_RESPONSE"}:
+                continue
+            found = True
+            source = f"{path.resolve()}:{number}"
+            at = row.get("created_at")
+            if not at:
+                gaps.append(f"反重力步骤缺少时间，无法判断统计范围 {source}")
+                incomplete.update(("agent", "tokens"))
+                continue
+            in_scope = lower <= timestamp(at) < upper
+            if row.get("started_at") and row.get("finished_at"):
+                begun, ended = timestamp(row["started_at"]), timestamp(row["finished_at"])
+                if ended < begun:
+                    raise ValueError(f"反重力步骤结束早于开始 {source}")
+                a, b = max(lower, begun), min(upper, ended)
+                if b > a:
+                    intervals.append({"start": iso(a), "end": iso(b), "source": source})
+            elif in_scope and row["type"] != "USER_INPUT":
+                incomplete.add("agent")
+            if row["type"] != "PLANNER_RESPONSE" or not in_scope:
+                continue
+            request = row.get("response_id") or row.get("request_id")
+            if not request and type(row.get("step_index")) is int:
+                request = f"{conversation_id}:step:{row['step_index']}"
+            incoming, outgoing, cached = (row.get(key) for key in
+                                           ("input_tokens", "output_tokens", "cache_read_tokens"))
+            needed = (incoming, outgoing, cached) if input_mode == "uncached" else (incoming, outgoing)
+            if not request or any(type(value) is not int or value < 0 for value in needed):
+                gaps.append(f"反重力调用缺少完整Token或稳定ID {source}")
+                incomplete.add("tokens")
+                continue
+            if input_mode == "total" and cached is not None and (type(cached) is not int
+                                                               or cached < 0 or cached > incoming):
+                raise ValueError(f"缓存输入与total口径矛盾 {source}")
+            usage.append({"provider": "antigravity", "response_id": f"{conversation_id}:{request}",
+                          "model": row.get("model"), "source": source,
+                          "usage": {"input_tokens": incoming + (cached if input_mode == "uncached" else 0),
+                                    "output_tokens": outgoing}})
+    if not found:
+        raise ValueError("未找到反重力transcript步骤，请使用指定会话的原始JSONL日志")
+    if "agent" in incomplete:
+        gaps.append("反重力日志只有步骤创建时间，缺少执行起止；未将相邻步骤或用户等待推算为工作时间")
+    return {"agent_intervals": intervals, "usage": usage, "gaps": gaps,
+            "incomplete": sorted(incomplete)}
+
+
+def execution_record(path: Path, kind: str, start: str, end: str) -> dict[str, Any]:
+    """Import a selected queue record or encoding receipt, never sweep a folder."""
+    lower, upper = timestamp(start), timestamp(end)
+    if upper <= lower or kind not in {"agent", "render"}:
+        raise ValueError("执行记录需要正向时间窗及agent或render分类")
+    data = read_json(path)
+    record = data.get("encoding", data) if kind == "render" else data
+    if not record.get("started_at") or not record.get("finished_at"):
+        raise ValueError(f"执行回执缺少实际起止时间：{path}")
+    if kind == "render" and "encoding_seconds" not in record:
+        raise ValueError("压制须使用带encoding_seconds的编码回执，不能把整个GPU任务当编码")
+    begun, ended = timestamp(record["started_at"]), timestamp(record["finished_at"])
+    if ended < begun:
+        raise ValueError("执行回执结束早于开始")
+    a, b = max(lower, begun), min(upper, ended)
+    return {kind + "_intervals": ([{"start": iso(a), "end": iso(b), "source": str(path.resolve())}]
+                                 if b > a else [])}
+
+
 def calculate(data: dict[str, Any]) -> dict[str, Any]:
     if not data.get("scope"):
         raise ValueError("必须说明本次交付版本及统计范围scope")
@@ -165,8 +244,14 @@ def calculate(data: dict[str, Any]) -> dict[str, Any]:
     coverage = {key: data.get("coverage", {}).get(key, "partial") for key in (*observed, "tokens")}
     if any(value not in {"complete", "partial", "unavailable"} for value in coverage.values()):
         raise ValueError("coverage只允许complete、partial、unavailable")
+    gaps = list(data.get("gaps", []))
+    for key, empty in {**{key: value == 0 for key, value in observed.items()},
+                       "tokens": not data.get("usage")}.items():
+        if empty and coverage[key] == "complete" and not str(data.get("zero_work_evidence", {}).get(key, "")).strip():
+            coverage[key] = "partial"
+            gaps.append(f"{key}无记录且没有确认未发生该类工作的依据，不能标为完整或补0")
     total = seconds(agent + render + human)
-    complete = all(coverage[key] == "complete" for key in observed) and not data.get("gaps")
+    complete = all(coverage[key] == "complete" for key in observed) and not gaps
     available = {key: (None if coverage[key] == "unavailable" or (
         value == 0 and coverage[key] != "complete") else value) for key, value in observed.items()}
     return {
@@ -178,11 +263,12 @@ def calculate(data: dict[str, Any]) -> dict[str, Any]:
                                           else seconds(human) + seconds(agent + render) - total),
         "observed_union_seconds": total if any(value is not None for value in available.values()) else None,
         "complete": complete,
-        "estimated": bool(count) or any(row.get("estimated") for row in data.get("render_intervals", [])),
+        "estimated": bool(count) or any(row.get("estimated") for key in ("agent_intervals", "render_intervals", "human_intervals")
+                                       for row in data.get(key, [])),
         "human_effective_saves": count,
         "intervals": {key: [{"start": iso(a), "end": iso(b)} for a, b in intervals]
                       for key, intervals in (("agent", agent), ("render", render), ("human", human))},
-        "tokens": token_usage(data.get("usage", [])), "gaps": data.get("gaps", []),
+        "tokens": token_usage(data.get("usage", [])), "gaps": gaps,
     }
 
 
@@ -223,22 +309,38 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="统计本次交付的活跃区间、人工15分钟封顶估算和Token")
     parser.add_argument("--input", required=True, type=Path, help="已有记录整理出的内部计时输入")
     parser.add_argument("--rollout", type=Path, action="append", default=[])
+    parser.add_argument("--antigravity", nargs=2, action="append", default=[], metavar=("CONVERSATION_ID", "JSONL"))
+    parser.add_argument("--antigravity-input-mode", choices=("uncached", "total"),
+                        help="该日志input_tokens是否不含缓存；必须按导出格式明确指定")
+    parser.add_argument("--execution-record", nargs=2, action="append", default=[], metavar=("KIND", "JSON"))
     parser.add_argument("--start", help="所选对话的本次制作起点，ISO时间含时区")
     parser.add_argument("--end", help="本次交付截止，ISO时间含时区")
     parser.add_argument("--report", required=True, type=Path, help="工程TXT结论")
     parser.add_argument("--evidence", type=Path, help="可选内部区间与计算结果")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
-    inputs = {args.input.resolve(), *(path.resolve() for path in args.rollout)}
+    inputs = {args.input.resolve(), *(path.resolve() for path in args.rollout),
+              *(Path(path).resolve() for _, path in args.antigravity + args.execution_record)}
     outputs = [args.report, *([args.evidence] if args.evidence else [])]
     if len({path.resolve() for path in outputs}) != len(outputs) or any(path.resolve() in inputs for path in outputs):
         raise ValueError("统计输出不能覆盖输入或互相覆盖")
     data = read_json(args.input)
-    if args.rollout and not (args.start and args.end):
+    if (args.rollout or args.antigravity or args.execution_record) and not (args.start and args.end):
         parser.error("读取执行记录必须同时指定--start和--end")
     for path in args.rollout:
         extracted = rollout_records(path, args.start, args.end)
         for key, rows in extracted.items():
+            data.setdefault(key, []).extend(rows)
+    if args.antigravity and not args.antigravity_input_mode:
+        parser.error("读取反重力日志必须指定--antigravity-input-mode")
+    for conversation_id, path in args.antigravity:
+        extracted = antigravity_records(Path(path), conversation_id, args.start, args.end, args.antigravity_input_mode)
+        for key in extracted.pop("incomplete"):
+            data.setdefault("coverage", {})[key] = "partial"
+        for key, rows in extracted.items():
+            data.setdefault(key, []).extend(rows)
+    for kind, path in args.execution_record:
+        for key, rows in execution_record(Path(path), kind, args.start, args.end).items():
             data.setdefault(key, []).extend(rows)
     report = calculate(data)
     text = report_text(report)

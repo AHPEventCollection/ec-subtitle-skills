@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from common import file_sha256, load_events, package_input_hash, read_json, write_json
-from song_sofa import SCHEMA, artifact, singing
+from song_sofa import LEGACY_SCHEMA, artifact, singing
 
 
 def seed_sofa(section, start=None, end=None):
@@ -42,7 +42,8 @@ def seed_sofa(section, start=None, end=None):
     for key in ("mix", "vocals", "sofa_audio"):
         files[key] = artifact(section / package["audio_path"], section)
     receipt = base / "receipt.json"
-    write_json(receipt, {"schema": SCHEMA, "input_hash": package["input_hash"], "commands": commands, "files": files})
+    write_json(receipt, {"schema": LEGACY_SCHEMA, "input_hash": package["input_hash"],
+                         "commands": commands, "files": files})
     path = section / "report.json"
     report = read_json(path) if path.exists() else {}
     report["sofa_alignment"] = {"path": receipt.relative_to(section).as_posix(), "sha256": file_sha256(receipt)}

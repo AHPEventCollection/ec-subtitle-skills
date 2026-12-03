@@ -1,4 +1,4 @@
 interface:
-  display_name: "单曲MV双语字幕"
+  display_name: "单曲MV双语字幕2.22.0"
   short_description: "MV片源画面歌词优先、缺失部分对齐、编辑器校对及字幕发布交付"
   default_prompt: "使用$music-video-subtitle按本次请求制作MV字幕、歌词弹幕或平台文案；完整字幕任务先检查片源成体系歌词，有则直接采用正文、断句和显示时间，只补缺失部分，无可用字幕时再查询歌词和机器对齐，交付现有编辑器校对并回读保存结果，沿用原有人工确认、出片、文案与归档授权"

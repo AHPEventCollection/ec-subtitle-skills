@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-VERSION = "2.21.0"
+VERSION = "2.22.0"
 MP4_COPY_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 

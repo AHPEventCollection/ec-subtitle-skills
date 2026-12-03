@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
+from math import ceil
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,8 @@ from common import (
     write_json,
 )
 from subtitle_core import load_transcript
+from mc_timing import word_boundaries, words_in_range
+from subtitle_core.text_match import normalize_text
 
 
 STRONG_BREAKS = "。！？?!；;"
@@ -73,17 +77,18 @@ SHORT_REPLY_TEXTS = {
     "へえ",
 }
 SPEAKER_KEYS = ("speaker", "speaker_id", "speaker_label")
+_KANJI_WITH_HIRAGANA = re.compile(r"[\u3400-\u9fff々〆]([ぁ-ゖ]+)")
+_STANDALONE_PARTICLES = {
+    "は", "が", "を", "に", "へ", "と", "で", "の", "も", "や", "か", "ね", "よ",
+    "から", "まで", "より", "だけ", "など", "って", "には", "にも", "では", "でも", "とは", "への", "との", "での",
+}
 
 
-def _position_for_ratio(text: str, ratio: float) -> int:
-    total = max(1, display_units(text))
-    target = total * ratio
-    used = 0
-    for index, character in enumerate(text, start=1):
-        used += display_units(character)
-        if used >= target:
-            return index
-    return max(1, len(text) - 1)
+def _okurigana_internal_cuts(text: str) -> set[int]:
+    """Whisper can split one inflected word into a kanji and several kana tokens."""
+    return {cut for match in _KANJI_WITH_HIRAGANA.finditer(text)
+            if match[1] not in _STANDALONE_PARTICLES
+            for cut in range(match.start(1), match.end(1))}
 
 
 def _split_text(
@@ -91,7 +96,7 @@ def _split_text(
     part_count: int,
     max_units: int,
     target_ratios: list[float] | None = None,
-    preferred_ratios: list[float] | None = None,
+    word_cuts: set[int] | None = None,
 ) -> tuple[list[str], list[float]]:
     text = text.strip()
     if part_count <= 1:
@@ -108,12 +113,11 @@ def _split_text(
             display_units(text[:position]) / total_units
             for position in strong_positions
         ]
-        return pieces, ratios
-    preferred_positions = {
-        _position_for_ratio(text, ratio)
-        for ratio in (preferred_ratios or [])
-        if 0.0 < ratio < 1.0
-    }
+        if all(display_units(piece) <= max_units for piece in pieces):
+            return pieces, ratios
+    preferred_positions = {position for position in range(1, len(text))
+                           if word_cuts and len(normalize_text(text[:position])) in word_cuts}
+    blocked = _okurigana_internal_cuts(text)
     cuts = []
     previous = 0
     for cut_number in range(1, part_count):
@@ -125,6 +129,8 @@ def _split_text(
         )
         candidates = []
         for position in range(previous + 1, len(text)):
+            if position in blocked:
+                continue
             left = text[previous:position].strip()
             right = text[position:].strip()
             if not left or not right:
@@ -134,21 +140,23 @@ def _split_text(
             actual_ratio = display_units(text[:position]) / total_units
             previous_character = text[position - 1]
             next_character = text[position]
-            if previous_character in STRONG_BREAKS:
+            if position in preferred_positions:
                 penalty = 0.0
-            elif position in preferred_positions:
-                penalty = 0.03
+            elif previous_character in STRONG_BREAKS:
+                penalty = 0.15 if preferred_positions else 0.0
             elif previous_character.isspace() or next_character.isspace():
                 penalty = 0.06
             elif previous_character in SOFT_BREAKS:
                 penalty = 0.1
             else:
                 penalty = 0.55
-            penalty += max(0, left_units - max_units) / max_units * 0.1
+            natural = (previous_character in STRONG_BREAKS + SOFT_BREAKS
+                       or previous_character.isspace() or next_character.isspace())
+            if preferred_positions and position not in preferred_positions and not natural:
+                penalty += 2.0
+            penalty += 4.0 if left_units > max_units else 0.0
             penalty += (
-                max(0, right_units - max_units * remaining_parts)
-                / max_units
-                * 0.1
+                4.0 if right_units > max_units * remaining_parts else 0.0
             )
             if (
                 previous_character.isascii()
@@ -164,10 +172,8 @@ def _split_text(
                 )
             )
         if not candidates:
-            position = _position_for_ratio(text, target_ratio)
-            position = max(previous + 1, min(len(text) - 1, position))
-        else:
-            _, position = min(candidates)
+            return [text], []
+        _, position = min(candidates)
         cuts.append(position)
         previous = position
     pieces = []
@@ -324,6 +330,8 @@ def _merge_short_prefixes(
         current = {**events[index]}
         if (
             index + 1 < len(events)
+            and current.get("timing_quality") != "manual"
+            and events[index + 1].get("timing_quality") != "manual"
             and _can_merge_short_prefix(
                 current,
                 events[index + 1],
@@ -350,23 +358,17 @@ def _merge_short_prefixes(
                 ),
                 "evidence": evidence,
             }
+            qualities = {current.get("timing_quality"), following.get("timing_quality")}
+            for quality in ("estimated", "manual", "aligned", "asr_word"):
+                if quality in qualities:
+                    current["timing_quality"] = quality
+                    break
             merged_event_count += 1
             index += 2
         else:
             index += 1
         merged.append(current)
     return merged, merged_event_count
-
-
-def _preferred_segment_ratios(segments: list[dict]) -> list[float]:
-    widths = [max(1, display_units(str(segment.get("text", "")))) for segment in segments]
-    total = sum(widths)
-    cumulative = 0
-    ratios = []
-    for width in widths[:-1]:
-        cumulative += width
-        ratios.append(cumulative / total)
-    return ratios
 
 
 def _internal_strong_positions(text: str) -> list[int]:
@@ -420,67 +422,31 @@ def _part_count(event: dict[str, Any], segments: list[dict]) -> int:
     ):
         count = 2
     duration = float(event["end"]) - float(event["start"])
+    count = max(count, ceil(display_units(source) / SOURCE_MAX_DISPLAY_UNITS),
+                ceil(display_units(translation) / TRANSLATION_MAX_DISPLAY_UNITS))
     return min(count, max(1, int(duration / 0.45)), 6)
 
 
-def _timing_boundaries(
-    event: dict[str, Any],
-    segments: list[dict],
-    ratios: list[float],
-) -> list[float]:
-    if not ratios:
-        return []
-    candidates = []
-    word_widths = []
-    words = []
-    for segment in segments:
-        segment_words = segment.get("words") or []
-        if segment_words:
-            words.extend(segment_words)
-        else:
-            words.append(
-                {
-                    "start": segment["start"],
-                    "end": segment["end"],
-                    "text": segment.get("text", ""),
-                }
-            )
-    for word in words:
-        word_widths.append(max(1, display_units(str(word.get("text", "")))))
-    total_width = sum(word_widths)
-    cumulative_width = 0
-    for word, width in zip(words[:-1], word_widths[:-1]):
-        cumulative_width += width
-        candidates.append(
-            (
-                cumulative_width / max(1, total_width),
-                float(word["end"]),
-            )
-        )
+def _timing_ranges(event: dict, parts: list[str], ratios: list[float],
+                   anchors: dict[int, tuple[float, float]]) -> list[tuple[float, float, str]]:
     start = float(event["start"])
     end = float(event["end"])
-    boundaries = []
+    ranges = []
     previous = start
-    for index, ratio in enumerate(ratios):
-        remaining = len(ratios) - index
-        valid = [
-            candidate
-            for candidate in candidates
-            if candidate[1] >= previous + 0.35
-            and candidate[1] <= end - 0.35 * remaining
-        ]
-        if valid:
-            _, boundary = min(
-                valid,
-                key=lambda candidate: abs(candidate[0] - ratio),
-            )
-        else:
-            boundary = start + (end - start) * ratio
-            boundary = max(previous + 0.35, boundary)
-            boundary = min(end - 0.35 * remaining, boundary)
-        boundaries.append(round(boundary, 3))
-        previous = boundary
-    return boundaries
+    offset = 0
+    previous_estimated = False
+    for index, (part, ratio) in enumerate(zip(parts, ratios)):
+        offset += len(normalize_text(part))
+        lower = previous + 0.2
+        upper = end - 0.2 * (len(ratios) - index)
+        left, right = anchors.get(offset, (0.0, 0.0))
+        estimated = not lower <= left <= right <= upper
+        if estimated:
+            left = right = min(upper, max(lower, start + (end - start) * ratio))
+        ranges.append((previous, left, "estimated" if estimated or previous_estimated else "aligned"))
+        previous, previous_estimated = right, estimated
+    ranges.append((previous, end, "estimated" if previous_estimated else "aligned"))
+    return ranges
 
 
 def reflow_events(
@@ -496,15 +462,18 @@ def reflow_events(
     for event in merged_events:
         segments = _matching_segments(event, transcript_segments)
         part_count = _part_count(event, segments)
-        if part_count <= 1:
+        if part_count <= 1 or event.get("timing_quality") == "manual":
             output.append({**event})
             continue
-        preferred_ratios = _preferred_segment_ratios(segments)
+        source_text = event_source_text(event)
+        anchors = word_boundaries(source_text, words_in_range(
+            transcript_segments, float(event["start"]), float(event["end"])))
+        word_cuts = set(anchors) - {0, len(normalize_text(source_text))}
         source_parts, source_ratios = _split_text(
-            event_source_text(event),
+            source_text,
             part_count,
             SOURCE_MAX_DISPLAY_UNITS,
-            preferred_ratios=preferred_ratios,
+            word_cuts=word_cuts,
         )
         if len(source_parts) != part_count:
             output.append({**event})
@@ -518,26 +487,21 @@ def reflow_events(
         if len(translation_parts) != part_count:
             output.append({**event})
             continue
-        boundaries = _timing_boundaries(event, segments, source_ratios)
-        if len(boundaries) != part_count - 1:
-            output.append({**event})
-            continue
-        times = [
-            float(event["start"]),
-            *boundaries,
-            float(event["end"]),
-        ]
-        for index, (source, translation) in enumerate(
-            zip(source_parts, translation_parts)
-        ):
+        start, end = float(event["start"]), float(event["end"])
+        first = max(start, anchors.get(0, (start, start))[1])
+        last = min(end, anchors.get(len(normalize_text(source_text)), (end, end))[0])
+        timing_event = dict(event, start=first, end=last) if last - first >= 0.2 * part_count else event
+        ranges = _timing_ranges(timing_event, source_parts, source_ratios, anchors)
+        for source, translation, (start, end, quality) in zip(source_parts, translation_parts, ranges):
             evidence = list(event.get("evidence") or [])
             if "timed_sentence_reflow" not in evidence:
                 evidence.append("timed_sentence_reflow")
             output.append(
                 {
                     **event,
-                    "start": round(times[index], 3),
-                    "end": round(times[index + 1] - (0.02 if index < part_count - 1 else 0.0), 3),
+                    "start": round(start, 3),
+                    "end": round(end, 3),
+                    "timing_quality": "estimated" if event.get("timing_quality") == "estimated" else quality,
                     "source_text": source,
                     "translation": translation,
                     "evidence": evidence,
@@ -552,6 +516,7 @@ def reflow_events(
         "new_event_count": len(output),
         "split_event_count": split_event_count,
         "merged_event_count": merged_event_count,
+        "estimated_event_count": sum(event.get("timing_quality") == "estimated" for event in output),
         "max_source_units": max(
             (display_units(event_source_text(event)) for event in output),
             default=0,
@@ -658,9 +623,10 @@ def reflow_section(
             {
                 "code": "timed_sentence_reflow_review_required",
                 "detail": (
-                    "MC events were reflowed using source word timing; "
+                    "MC events were reflowed; "
                     f"split={metrics['split_event_count']}; "
                     f"merge={metrics['merged_event_count']}; "
+                    f"estimated={metrics['estimated_event_count']}; "
                     "review sentence, continuation, and speaker boundaries"
                 ),
             }

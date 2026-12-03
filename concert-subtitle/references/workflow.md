@@ -37,7 +37,13 @@
 
 运行时先读项目`.subtitle-runtime.json`并运行`runtime_manager.py doctor --task prepare`；转写前检查`--task mc`，歌曲对齐由`song_sofa.py`自行检查`song-sofa`环境。已有唯一可用运行时就复用，缺失或不唯一时按[运行时](runtime.md)报告内容、空间和候选位置，获得确认后才安装；不在单场工作区创建虚拟环境、模型缓存或工具副本
 
-字幕默认底部居中。只有素材分析发现原片姓名条、原歌词等实际遮挡时，才调整受影响的字幕句；不默认所有歌曲开头抬高45秒、不整体移到侧面，也不改正文、时间与字号。按稳定事件ID在`presentation.subtitle_positions`记录`{"section_id":"song_01","event_id":"line_001","margin_v":160}`，数值使用1920×1080坐标；只对列出的句子改底部边距，其他句子自动保持默认位置。字幕事件尚未产生时先记冲突画面和时间点，生成事件后再填写ID。分段预览、整场预览与正式ASS共用该配置，未知或失效ID会报错；调整后复查受影响画面，不新增全场位置审核门禁
+字幕默认底部居中。只有素材分析发现原片姓名条、原歌词等实际遮挡时，才调整受影响的字幕句；不默认所有歌曲开头抬高45秒、不整体移到侧面，也不改正文、时间与字号。按稳定事件ID在`presentation.subtitle_positions`配置位置，使用1920×1080坐标
+
+- 上移保留原有`{"section_id":"song_01","event_id":"line_001","margin_v":160}`写法
+- 局部左挪可用`{"section_id":"song_01","event_id":"line_001","x":750,"alignment":2}`，`x`是水平锚点，范围80至1840；`alignment`为底部左对齐1、居中2或右对齐3，默认2，可与`margin_v`组合
+- 不填`margin_v`保持默认底边距58；不填`x`时按左、居中、右分别使用80、960、1840。排版按可用宽度水平压缩，仍保持原字号；过度压缩或画面冲突需重新选择位置
+
+只对列出的句子调整，下一句自动恢复默认。字幕事件尚未产生时先记冲突画面和时间点，生成事件后再填写ID。分段预览、整场预览与正式ASS共用该配置，未知或失效ID会报错；调整后复查受影响画面，不新增全场位置审核门禁
 
 将画面分析结论写入区间输入文件的同级`presentation`配置，建立Manifest时保留显式设置并补齐默认值。`progress_bar`采用1920×1080坐标，默认如下
 
@@ -74,7 +80,9 @@ python scripts/transcribe.py concert --concert-dir "<concert-dir>"
 python scripts/suggest_sections.py --concert-dir "<concert-dir>" --setlist "<setlist.txt>" --artist "<作品歌手>"
 ```
 
-`transcribe.py concert`对独立FLAC做整场转写，固定30秒窗口且不开VAD，避免歌声和人群声段被整段跳过；结果写入`run/evidence/transcripts/concert.transcript.json`，只作证据。`suggest_sections.py`按歌单取得已知歌词（沿用下方查找规则，`--offline`只用已保存结果），再用歌词行在转写中的出现位置定位每首歌：带时间戳的LRC要求各行对同一个“曲内时间→整场时间”偏移达成一致，偶然相似的句子因此不会把歌拉错位置；比乐队整体响度低的连续讲话成为MC候选，其余时间作为待写明的空洞
+`transcribe.py concert`把独立FLAC解码到16kHz，以同一批采样运行最长30秒的Whisper窗口。默认相邻窗口重叠3秒，按奇偶窗口分为两个互不重叠的推理批次，复用同一个模型并按原窗口顺序合并。超过15秒的重叠按相同原则增加交错批次。`--overlap-seconds 0`使用连续无重叠窗口和单批调用。保持VAD关闭，覆盖解码音频的首尾。窗口接缝按重叠时段和重复文本合并，`audio_timing`记录窗口重叠、推理批次数及合并统计。解码与请求时长差超过0.25秒时停止。结果写入`run/evidence/transcripts/concert.transcript.json`，用作ASR证据
+
+`suggest_sections.py`按歌单取得已知歌词（沿用下方查找规则，`--offline`只用已保存结果），再用歌词行在转写中的出现位置定位每首歌。带时间戳的LRC要求各行对同一个“曲内时间→整场时间”偏移达成一致。比乐队整体响度低的连续讲话成为MC候选，其余时间作为待写明的空洞
 
 候选写入`input/sections.candidates.json`和同名TXT，每段带锚点行数、起止依据和各自的置信度，未能定位的曲目附应在的时间窗口。它不是确认结果：逐段对照音频与画面核对边界，补上未定位的歌，另存为区间文件。候选带`candidate_only`，`index_concert.py`拒绝直接读取；每段`boundary_source`里的“待音画核对”在核对该段后改写为实际依据，未改写的段在Manifest的`index_warnings`中列为`unverified_candidate_boundaries`。歌词查询结果和来源随候选带入，建Manifest时不重复查找；需要网易登录时加`--netease-cookie-file`。歌单中的DJ串烧或组曲用`type: "medley"`，在`medley_sources`列出其中出现的每首歌，契约见[分段契约](section-contracts.md#串烧)
 
@@ -100,7 +108,11 @@ ASR只能提供区间证据，不能单独决定已知歌词正文
 多个身份匹配候选；网易有原文但没有中文时保留原文并标记缺失，网易没有可用
 原文时才回退LRCLIB。全部来源、状态和查询证据写入Manifest
 
-歌词获取沿用以下顺序：
+### 歌词复用与检索缺口
+
+获取前先检查项目或系列总控指定的最新人工定稿。记录来源文件、内容哈希、采用的文字或译文及人工确认状态；同曲不同场只复用经核对的正文与翻译，现场删唱、接唱、重复和即兴另行对照，不继承旧时间轴、分色或批准状态。已找到可用定稿时提供`lyrics_path`、`translation_path`，不再重新下载旧版本
+
+没有可用定稿时沿用以下顺序：
 
 1. 先同时匹配作品歌名与作品歌手，错误歌手候选直接排除，不以热度或双语齐全抵消身份错误。默认获取完整版，排除TV-size、short和伴奏版，再在符合身份的候选中优先原文`lrc`与中文`tlyric`齐全者；不逐首增加版本审批
 2. 网易有原文而无中文时保留原文并记录`translation_status:not_found`；只有没有可用原文时才回退LRCLIB，LRCLIB只补原文
@@ -110,6 +122,10 @@ ASR只能提供区间证据，不能单独决定已知歌词正文
 长标题先查完整名称，再尝试明确别名及去副标题的查询，不用任意子串认定同一首歌。翻唱以作品原唱检索，不直接拿本场演唱者找歌词；在对应歌曲配置`lyrics_query`的`title`、`artist`，需要时提供`title_aliases`与`artist_aliases`数组，不改变现场演出署名。确实制作短版时才显式使用`allow_short_version:true`。用户已有可用歌词直接复用，不为版本筛选重新下载。独立查询入口支持`--title-alias`、`--artist-alias`及`--allow-short-version`
 
 网易默认可无Cookie请求；需要已有登录态时使用`NETEASE_COOKIE`、`MUSIC_U`、`NETEASE_COOKIE_FILE`，或在入口传`--netease-cookie-file <path>`，Cookie文本不得写入命令行
+
+自动站点无结果后，以作品名、原唱和明确别名进行不限站点的关键词检索，检查官方歌词、唱片内页及网友提供的字幕或听写来源；核对作品身份和正文，保存查询与结果。没有新线索就记录已查范围及缺口，不反复换站点名空搜，不把未检出写成不存在
+
+仍缺原词时，仅将该曲保留为`lyrics_status:not_found`，继续其他歌曲与MC。可整理听写候选供人工核对，存于该曲证据目录，明确未核定；用户同意尝试听写不等于已经确认正文。核定后保存独立原词文件和人工结论，补入路径、重建该段工作包，再走SOFA与正常审核。未核定候选不能用于正式唱词、批准或成片，整场草稿按已有缺项清单如实交付
 
 ## 阶段C：工作包
 
@@ -140,8 +156,8 @@ python scripts/concert_pipeline.py prepare `
 
 Manifest同时记录`timeline_gaps`（区间外每段时间及其`disposition`）和`index_warnings`。全部置信度相同或边界几乎都是整秒时给出警告，这通常意味着边界仍是占位值；仍带候选标记的段同样列出；核实后修正区间文件并重建。Manifest不保存分段进度，进度只在各段`status.json`
 
-自动歌词查找失败的歌曲仍可保留Manifest诊断信息，但缺少已知原词属于硬gate，
-不得让ASR正文或无来源翻译继续进入正式歌曲流程
+自动歌词查找失败的歌曲仍可保留Manifest诊断信息，缺少已知或经人工核定原词属于该曲硬gate，
+不得让未核定ASR正文或无来源翻译继续进入正式歌曲流程。`build_work_packages.py --section <id>`与分段制作命令可继续其他具备材料的段，不把该曲缺口扩大为全场等待
 
 歌曲事件时间使用相对正式区间起点的秒数。分段音频包含上下文，`input.json`同时记录音频起点和正式区间起点
 
@@ -259,11 +275,13 @@ MC单条日文超过56显示单位或中文超过44显示单位时自动gate直�
 文本对齐，并输出首尾时间误差、覆盖率和误差分桶。该报告是后续参数优化证据，
 不参与当前分段批准，也不得反向覆盖人工终版
 
+MC被指出持续提前、滞后或越往后越偏时，先核对原片、独立音频和预览的相同时间点，再核对分段`audio_context_origin`、`section_start`与转写`timeline_origin`，区分统一偏移、随时间变化和个别句界错误。使用同一时间轴的机器稿和人工参照运行`evaluate_subtitle_timing.py --hypothesis <机器稿> --reference <人工稿> --report-json <工程报告.json> --report-txt <时间偏差诊断.txt>`，报告给出有符号偏差和前后变化；负值表示机器提前。至少6组匹配、60%覆盖及30秒跨度才描述偏移模式，阈值仅用于排查，不构成听校或自动平移依据。参照不足时保留待核，不把另一场的修正秒数套来，不据此宣称Whisper或源片就是原因
+
 ### 待检查文件整理
 
 分段和整场预览统一使用最高540p、H.264目标550kbps／峰值700kbps、AAC双声道80kbps、每2秒关键帧；保持原帧率和时间轴，不放大低分辨率素材。视频保持无新增字幕，配同名外挂ASS，优先保证字幕可读和跳转方便。按目标总码率估算约每小时284MB，2小时40分约760MB，实际大小随编码波动；默认不为预览提高画质
 
-需要整场轻量视频时运行`python scripts/build_review_clips.py --concert-dir "<concert-dir>" --mode preview`，生成`待检查/整场预览/整场预览.mp4`与同名ASS。视频来源、时长、编码规格和文件哈希相符时复用视频，仅刷新未被人工修改的生成字幕。原片字幕与报幕判断、图形配置沿用阶段A的素材分析
+用户要求整场看、完整预览或预览视频时运行`python scripts/build_review_clips.py --concert-dir "<concert-dir>" --mode preview`，交付`待检查/整场预览/整场预览.mp4`、同名ASS和波形，不再只给字幕或追问是否需要视频。视频来源、时长、编码规格和文件哈希相符时复用视频，仅刷新未被人工修改的生成字幕。仅明确要求挂回已有源片时用`--mode source`。预览默认探测NVENC、QSV、AMF并通过共享GPU队列执行，均不可用时才回退CPU并记录；原片字幕与报幕判断、图形配置沿用阶段A的素材分析
 
 面向用户的唯一检查入口是`<concert-dir>/待检查`，交付时直接给出该目录；`events.json`只是内部底稿，不能作为可播放、可校对的交付物，不另建`待校对`
 

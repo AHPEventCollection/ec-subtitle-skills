@@ -10,6 +10,7 @@ from assess_mc_complexity import (
     load_assessment,
     validate_assessment,
 )
+from mc_timing import ESTIMATED_NOTE, TIMING_QUALITIES
 from singing_attribution import validate_singing_events
 from song_sofa import check_song_sofa
 from common import (
@@ -293,6 +294,17 @@ def validate_section(section_dir: Path, update: bool = True, *, persist: bool = 
         )
 
     if package.get("section_type") == "mc":
+        estimated = []
+        for index, event in enumerate(events):
+            quality = event.get("timing_quality")
+            if quality == "estimated":
+                estimated.append({"event_id": event.get("id"), "event_index": index,
+                                  "start": event.get("start"), "end": event.get("end")})
+            elif "timing_quality" in event and (not isinstance(quality, str) or quality not in TIMING_QUALITIES):
+                hard_failures.append({"code": "invalid_mc_timing_quality", "event_index": index})
+        if estimated:
+            review_flags.append({"code": "estimated_mc_timing_review_required", "count": len(estimated),
+                                 "events": estimated, "note": ESTIMATED_NOTE})
         mc_complexity = load_assessment(section_dir)
         if mc_complexity is None:
             hard_failures.append({"code": "missing_mc_complexity_assessment"})

@@ -62,6 +62,7 @@ review/alignment/
 ├── candidate-build.md
 ├── preflight-<mode>.md
 ├── candidate-check-<mode>.md
+├── sofa-line-phones.json
 └── candidates/
     ├── whisper-only.srt
     ├── sofa-only.srt
@@ -90,6 +91,12 @@ review/editor/candidate/
 `review/preview/`由候选复对和正式预览共用；候选阶段的SRT仍是待审字幕，不等于审定`master.ass`。进入正式预览后，同一个视频加载同名ASS，候选SRT改名保留，不再复制视频
 
 `master-guard.sha256`只保护人工`master.ass`不被机器候选阶段改写，不是通用状态机或全项目哈希清单
+
+`sofa-line-phones.json`按歌词顺序保留正文音素标签、原始HTK的100纳秒刻度及其毫秒显示时间，每句首尾与`sofa-only.srt`一致。AP和SP继续单列审计。`alignment-validate`回读原始运行、侧车和候选；重跑原有`build-candidate`可为旧候选补生成侧车
+
+句内拆行可调用本Skill的`sofa_phone_evidence.split_phone_line(line, phone_cuts, char_cuts)`。使用从0计数的句内音素偏移，提供对应字符偏移时同时返回各段原文。返回的子句使用各组首尾音素时间，保证正时长和零重叠，供编辑器人工拆句时参考
+
+`candidate-check-sofa.md`沿用长于12秒、短于0.3秒的句长复核，并列出`silence_overlap_anomalies`。以分离后的`work/vocals.wav`按20毫秒计算RMS，连续至少1.5秒低于或等于−45dBFS时计为长静音。歌词首尾伸入超过0.8秒或整句跨过长静音区时记录待复核区间。诊断报告区分检查成功和读取失败，保持候选与人工轴由既有流程管理
 
 ## 必须停止
 

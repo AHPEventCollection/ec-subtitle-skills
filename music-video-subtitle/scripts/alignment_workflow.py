@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import re
 import subprocess
 import unicodedata
@@ -16,6 +17,7 @@ from common import (
     write_text,
 )
 from lyrics_source import lyric_text
+from sofa_phone_evidence import HTK_TICKS_PER_SECOND, diagnose_silence, line_phone_record, read_htk
 from subtitle_io import Cue, load_cues, render_srt, validate_cues
 
 
@@ -25,7 +27,6 @@ ROLE_VALUES = {"song", "speech", "unknown"}
 TIME_FIELD_NAMES = {"time", "start", "end", "timestamp", "lrc_start", "lrc_end"}
 SUSPICIOUS_TEXT = re.compile(r"[A-Za-z0-9]")
 RUBY_LIKE_TEXT = re.compile(r"[一-龥々〆ヵヶ]+[ /／]+[ァ-ヶー]+")
-SOFA_SILENCE_LABELS = {"AP", "SP"}
 COMMON_READINGS_FILE = (
     Path(__file__).resolve().parents[1] / "references" / "common-readings.tsv"
 )
@@ -448,33 +449,10 @@ def prepare_alignment(mv_dir: Path) -> Path:
     return audit_path
 
 
-def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
-    mv_dir = ensure_workspace(mv_dir)
-    review_dir = mv_dir / "review" / "alignment"
-    text_only = review_dir / "text-only.tsv"
-    if not text_only.is_file():
-        raise FileNotFoundError("尚未运行alignment-prepare")
-    htk_path = htk_path or (
-        mv_dir / "work" / "sofa-input" / "htk" / "words" / "vocals.lab"
-    )
-    if not htk_path.is_file():
-        raise FileNotFoundError(f"缺少SOFA HTK输出：{htk_path}")
-
+def _read_sofa_lines(htk_path: Path, text_only: Path) -> tuple[list[Cue], dict, dict]:
     with text_only.open("r", encoding="utf-8-sig", newline="") as handle:
         lyric_rows = list(csv.DictReader(handle, delimiter="\t"))
-    aligned: list[tuple[float, float, str]] = []
-    silence_counts = {label: 0 for label in sorted(SOFA_SILENCE_LABELS)}
-    for line_number, raw in enumerate(
-        htk_path.read_text(encoding="utf-8-sig").splitlines(), start=1
-    ):
-        parts = raw.split()
-        if len(parts) != 3:
-            raise ValueError(f"SOFA HTK第{line_number}行格式非法")
-        start, end, phone = parts
-        if phone in SOFA_SILENCE_LABELS:
-            silence_counts[phone] += 1
-            continue
-        aligned.append((int(start) / 10_000_000, int(end) / 10_000_000, phone))
+    aligned, silence_counts = read_htk(htk_path)
 
     expected_phones = [phone for row in lyric_rows for phone in row["phones"].split()]
     actual_phones = [phone for _start, _end, phone in aligned]
@@ -496,38 +474,62 @@ def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
         )
 
     cues: list[Cue] = []
-    reports: list[dict[str, str]] = []
+    line_phones = []
     cursor = 0
     for row in lyric_rows:
         if row["role"] != "song":
             raise ValueError("SOFA-only候选不能静默处理speech或unknown行")
-        line_phones = row["phones"].split()
-        group = aligned[cursor : cursor + len(line_phones)]
-        cursor += len(line_phones)
-        if len(group) != len(line_phones):
+        phone_count = len(row["phones"].split())
+        group = aligned[cursor : cursor + phone_count]
+        cursor += phone_count
+        if len(group) != phone_count:
             raise ValueError(f"第{row['line']}行SOFA音素数量不足")
-        start = group[0][0]
-        end = group[-1][1]
-        duration = end - start
+        record = line_phone_record(row["line"], row["japanese"], group,
+                                   lambda value: round(value * 1000) / 1000)
+        line_phones.append(record)
+        cues.append(Cue(record["start"], record["end"], row["chinese"], row["japanese"]))
+    validate_cues(cues)
+    return cues, {"schema": 1, "phone_count": len(aligned), "lines": line_phones}, silence_counts
+
+
+def _line_duration(line: dict) -> float:
+    phones = line.get("phones")
+    if phones:
+        return (phones[-1]["htk_end"] - phones[0]["htk_start"]) / HTK_TICKS_PER_SECOND
+    return round(line["end"] - line["start"], 6)
+
+
+def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
+    mv_dir = ensure_workspace(mv_dir)
+    review_dir = mv_dir / "review" / "alignment"
+    text_only = review_dir / "text-only.tsv"
+    if not text_only.is_file():
+        raise FileNotFoundError("尚未运行alignment-prepare")
+    htk_path = htk_path or (mv_dir / "work" / "sofa-input" / "htk" / "words" / "vocals.lab")
+    if not htk_path.is_file():
+        raise FileNotFoundError(f"缺少SOFA HTK输出：{htk_path}")
+
+    cues, line_phones, silence_counts = _read_sofa_lines(htk_path, text_only)
+    reports: list[dict[str, str]] = []
+    for line, cue in zip(line_phones["lines"], cues):
+        start, end = cue.start, cue.end
+        duration = _line_duration(line)
         flags: list[str] = []
         if duration > 12:
             flags.append("duration_gt_12s")
         if duration < 0.3:
             flags.append("duration_lt_0.3s")
-        cues.append(Cue(start, end, row["chinese"], row["japanese"]))
         reports.append(
             {
-                "line": row["line"],
+                "line": line["id"],
                 "start": f"{start:.3f}",
                 "end": f"{end:.3f}",
                 "duration": f"{duration:.3f}",
-                "japanese": row["japanese"],
-                "chinese": row["chinese"],
+                "japanese": cue.japanese,
+                "chinese": cue.chinese,
                 "review_flags": ",".join(flags),
             }
         )
-    validate_cues(cues)
-
     candidate_dir = review_dir / "candidates"
     candidate_dir.mkdir(parents=True, exist_ok=True)
     candidate = candidate_dir / "sofa-only.srt"
@@ -543,18 +545,47 @@ def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
             [
                 "# SOFA候选转换",
                 "",
-                f"- 正文音素　{len(actual_phones)}",
+                f"- 正文音素　{line_phones['phone_count']}",
                 f"- AP静音　{silence_counts['AP']}",
                 f"- SP静音　{silence_counts['SP']}",
                 "- AP与SP　仅保留审计，不计入歌词正文音素",
                 "- 正文音素顺序　逐项完全一致",
+                "- 句内音素侧车　sofa-line-phones.json",
                 "",
             ]
         ),
     )
     from repeat_evidence import record_raw_sofa
-    record_raw_sofa(mv_dir, candidate, htk_path, text_only)
+    raw = record_raw_sofa(mv_dir, candidate, htk_path, text_only)
+    _write_text_if_changed(review_dir / "sofa-line-phones.json",
+                           json.dumps({**line_phones, "raw_record": raw.name}, ensure_ascii=False, indent=2) + "\n")
     return candidate
+
+
+def _verified_sofa_lines(review_dir: Path, cues: list[Cue]) -> list[dict]:
+    path = review_dir / "sofa-line-phones.json"
+    if not path.is_file():
+        audit = review_dir / "candidates/sofa-conversion.md"
+        if audit.is_file() and "sofa-line-phones.json" in audit.read_text(encoding="utf-8"):
+            raise ValueError("当前SOFA转换缺少句内音素侧车，请重新转换并核对")
+        return [{"id": str(i), "start": cue.start, "end": cue.end}
+                for i, cue in enumerate(cues, start=1)]
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    pointer = (review_dir / "raw-sofa-current.txt").read_text(encoding="utf-8").strip()
+    if not pointer or Path(pointer).name != pointer or pointer != sidecar.get("raw_record"):
+        raise ValueError("SOFA句内音素侧车与当前原始运行不一致")
+    record = json.loads((review_dir / "raw-sofa" / pointer).read_text(encoding="utf-8"))
+    paths = []
+    for key in ("htk", "text_only"):
+        artifact = record["artifacts"][key]
+        source = Path(artifact["path"])
+        if _sha256(source).casefold() != artifact["sha256"].casefold():
+            raise ValueError("SOFA句内音素对应的原始输入已变化")
+        paths.append(source)
+    expected_cues, expected_sidecar, _ = _read_sofa_lines(*paths)
+    if sidecar != {**expected_sidecar, "raw_record": pointer} or render_srt(cues) != render_srt(expected_cues):
+        raise ValueError("SOFA句内音素侧车、原始音素与逐句候选不一致")
+    return sidecar["lines"]
 
 
 def _probe_duration(source: Path, ffprobe_value: str | None = None) -> float:
@@ -696,6 +727,22 @@ def validate_alignment_candidates(mv_dir: Path, mode: str = "sofa") -> Path:
         "- 重叠、负时长与空事件　通过",
     ]
     lines.extend(f"- {name}　{cue_counts[name]}条" for name in expected)
+    if "sofa-only.srt" in expected:
+        sofa_lines = _verified_sofa_lines(review_dir, load_cues(candidates / "sofa-only.srt"))
+        for line in sofa_lines:
+            duration = _line_duration(line)
+            if duration > 12 or duration < 0.3:
+                lines.append(f"- 长短句复核　第{line['id']}句 {duration:.3f}s")
+        scan, anomalies = diagnose_silence(mv_dir / "work" / "vocals.wav", sofa_lines)
+        lines.append(f"- silence_overlap_anomalies　{scan['status']}")
+        if scan["status"] == "checked":
+            lines.append(f"- 长静音区　{scan['long_silence_count']}处，重叠待复核　{len(anomalies)}处")
+            for item in anomalies:
+                lines.append(f"- 第{item['id']}句 {item['start']:.3f}–{item['end']:.3f}s，"
+                             f"静音 {item['silence_start']:.3f}–{item['silence_end']:.3f}s，"
+                             f"重叠 {item['overlap_seconds']:.3f}s，{', '.join(item['kinds'])}")
+        else:
+            lines.append(f"- 静音诊断未取得结果　{scan['reason']}")
     if mode in {"combined", "compare"}:
         lines.append("- Combined定位　仅供实验诊断，不是默认流程或终稿")
     lines.extend(["- 人工复对　必需", ""])

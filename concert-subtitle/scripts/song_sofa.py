@@ -13,8 +13,10 @@ from pathlib import Path
 
 from common import (VERSION, file_sha256, load_events, load_manifest, package_input_hash,
                     read_json, section_directory, update_status, utc_now, write_json)
+from sofa_phone_evidence import diagnose_silence, line_phone_record, read_htk
 
-SCHEMA = "concert-song-sofa/v1"
+SCHEMA = "concert-song-sofa/v2"
+LEGACY_SCHEMA = "concert-song-sofa/v1"
 SINGING = {"lyric", "lyric_adlib"}
 # Every section with sung lyrics gets SOFA timing; a medley is sung lyrics too
 SOFA_TYPES = {"song", "medley"}
@@ -52,28 +54,22 @@ def rows_from_plan(plan):
     return rows
 
 
-def read_alignment(path, rows, duration):
-    phones = []
-    previous = 0.0
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        if not line.strip():
-            continue
-        a, b, label = line.split()
-        a, b = int(a) / 10_000_000, int(b) / 10_000_000
-        if not (math.isfinite(a) and math.isfinite(b) and previous <= a < b <= duration + .001):
-            raise ValueError("SOFA实际输出含非正时长、重叠或越界音素")
-        previous = b
-        if label not in {"SP", "AP"}:
-            phones.append((a, b, label))
+def read_alignment_evidence(path, rows, duration):
+    phones, _ = read_htk(path, max_end=duration + .001)
     if [p[2] for p in phones] != [p for r in rows for p in r["phones"]]:
         raise ValueError("SOFA实际输出音素与本次完整唱词不一致")
-    aligned, cursor = [], 0
+    aligned, line_phones, cursor = [], [], 0
     for row in rows:
         group = phones[cursor:cursor + len(row["phones"])]
         cursor += len(group)
-        aligned.append({"id": row["id"], "source_text": row["source_text"],
-                        "start": round(group[0][0], 3), "end": round(group[-1][1], 3)})
-    return aligned
+        record = line_phone_record(row["id"], row["source_text"], group, lambda value: round(value, 3))
+        line_phones.append(record)
+        aligned.append({key: record[key] for key in ("id", "source_text", "start", "end")})
+    return aligned, {"schema": 1, "phone_count": len(phones), "lines": line_phones}
+
+
+def read_alignment(path, rows, duration):
+    return read_alignment_evidence(path, rows, duration)[0]
 
 
 def lyric_inputs(package):
@@ -117,12 +113,15 @@ def verified_alignment(section_dir, package, report):
         raise ValueError("歌曲未完成SOFA对齐与实际输出核验")
     receipt_path = checked_artifact(section_dir, ref)
     receipt = read_json(receipt_path)
-    if (receipt.get("schema") != SCHEMA or receipt.get("input_hash") != package.get("input_hash")
+    if (receipt.get("schema") not in {SCHEMA, LEGACY_SCHEMA}
+            or receipt.get("input_hash") != package.get("input_hash")
             or package.get("input_hash") != package_input_hash(package)):
         raise ValueError("SOFA记录与当前工作包不一致")
     inputs = {"audio": package["audio_path"], **lyric_inputs(package)}
     required = {*inputs, "plan", "lab", "htk", "aligned", "mix", "vocals",
                 "sofa_audio", "separation_run", "sofa_run"}
+    if receipt["schema"] == SCHEMA:
+        required.add("line_phones")
     if not required <= receipt.get("files", {}).keys():
         raise ValueError("SOFA实际执行材料不完整")
     for name, expected in inputs.items():
@@ -143,9 +142,11 @@ def verified_alignment(section_dir, package, report):
     lab = " SP ".join(" ".join(r["phones"]) for r in rows).split()
     if files["lab"].read_text(encoding="utf-8").split() != ["SP", *lab, "SP"]:
         raise ValueError("SOFA执行输入音素与逐句映射不一致")
-    actual = read_alignment(files["htk"], rows, duration)
+    actual, line_phones = read_alignment_evidence(files["htk"], rows, duration)
     if read_json(files["aligned"]) != actual:
         raise ValueError("SOFA逐句结果与原始音素输出不一致")
+    if "line_phones" in files and read_json(files["line_phones"]) != line_phones:
+        raise ValueError("SOFA句内音素侧车与原始音素输出不一致")
     return actual
 
 
@@ -445,7 +446,7 @@ def run_alignment(section_dir, plan_path, ap_detector="ladder", reuse_separation
     sofa_model = resolve_relative(root, sofa["artifacts"]["sofa_model"])
     tool = resolve_relative(root, sofa["artifacts"]["sofa_tool"])
     lab_text = "SP " + " SP ".join(" ".join(r["phones"]) for r in rows) + " SP\n"
-    aligned, attempts, inference = None, [], None
+    aligned, line_phones, attempts, inference = None, None, [], None
     for number, detector in enumerate(AP_LADDERS[ap_detector], start=1):
         suffix = "" if number == 1 else f"-{number}"
         # SOFA scans its folder, so the mix must not be a second inference input
@@ -460,7 +461,8 @@ def run_alignment(section_dir, plan_path, ap_detector="ladder", reuse_separation
         task = f"sofa-{run_dir.name}{suffix}"
         record = queued("sofa", task, command)
         try:
-            aligned = read_alignment(inference / "htk/words/vocals.lab", rows, duration)
+            aligned, line_phones = read_alignment_evidence(
+                inference / "htk/words/vocals.lab", rows, duration)
         except (OSError, ValueError) as error:
             # A rejected attempt stays on disk as evidence and is never promoted to a receipt
             attempts.append({"ap_detector": detector, "task": task, "rejected": str(error)})
@@ -473,17 +475,20 @@ def run_alignment(section_dir, plan_path, ap_detector="ladder", reuse_separation
         raise ValueError("SOFA实际输出未通过核验：" + "；".join(
             f"{row['ap_detector']}：{row['rejected']}" for row in attempts))
     write_json(run_dir / "aligned.json", aligned)
+    write_json(run_dir / "line_phones.json", line_phones)
+    silence_scan, silence_anomalies = diagnose_silence(vocals, aligned)
     for key, path in {"plan": run_dir / "plan.json", "mix": mix, "vocals": vocals,
                       "sofa_audio": inference / "vocals.wav", "lab": inference / "vocals.lab",
                       "htk": inference / "htk/words/vocals.lab",
-                      "aligned": run_dir / "aligned.json"}.items():
+                      "aligned": run_dir / "aligned.json", "line_phones": run_dir / "line_phones.json"}.items():
         evidence[key] = artifact(path, section_dir)
     receipt = run_dir / "receipt.json"
     write_json(receipt, {"schema": SCHEMA, "version": VERSION, "created_at": utc_now(),
                          "input_hash": package["input_hash"], "commands": commands, "files": evidence,
                          "attempts": attempts,
                          "reused_separation": reused["marker"] if reused else None,
-                         "timing_anomalies": timing_anomalies(aligned)})
+                         "timing_anomalies": timing_anomalies(aligned), "silence_scan": silence_scan,
+                         "silence_overlap_anomalies": silence_anomalies})
     report = {"sofa_alignment": artifact(receipt, section_dir)}
     verified_alignment(section_dir, read_json(section_dir / "input.json"), report)
     write_json(run_dir / "report-fragment.json", report)
@@ -549,6 +554,8 @@ def batch(concert_dir, section_ids=None, readings_path=None, adopt_results=False
             record = read_json(receipt)
             row.update(receipt=str(receipt), lines=len(read_json(receipt.parent / "aligned.json")),
                        attempts=record["attempts"], timing_anomalies=record["timing_anomalies"],
+                       silence_scan=record["silence_scan"],
+                       silence_overlap_anomalies=record["silence_overlap_anomalies"],
                        reused_separation=bool(record["reused_separation"]))
             if adopt_results:
                 adopt(section_dir, receipt)
@@ -558,6 +565,7 @@ def batch(concert_dir, section_ids=None, readings_path=None, adopt_results=False
         rows.append(row)
         print(f"{row['section_id']}: " + (row.get("error") or (
             f"{row['lines']}句，异常长短句{len(row['timing_anomalies'])}处"
+            + f"，静音重叠{len(row['silence_overlap_anomalies'])}处（{row['silence_scan']['status']}）"
             + ("，已采用" if row.get("adopted") else "，未采用"))), flush=True)
     summary = concert_dir / "run" / "evidence" / "sofa-batch" / f"{uuid.uuid4().hex}.json"
     write_json(summary, {"version": VERSION, "created_at": utc_now(), "adopt": adopt_results,

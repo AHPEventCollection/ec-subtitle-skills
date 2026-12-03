@@ -3,10 +3,12 @@ from __future__ import annotations
 # ruff: noqa: E402
 
 import csv
+import json
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +26,8 @@ from alignment_workflow import (
     preflight_alignment,
     validate_alignment_candidates,
 )
-from subtitle_io import Cue, render_srt, render_ass
+from sofa_phone_evidence import split_phone_line
+from subtitle_io import Cue, load_cues, render_srt, render_ass
 
 
 class AlignmentWorkflowTests(unittest.TestCase):
@@ -129,6 +132,61 @@ class AlignmentWorkflowTests(unittest.TestCase):
             )
             self.assertIn("AP静音　1", report)
             self.assertIn("SP静音　1", report)
+
+    def test_sofa_line_phones_share_srt_boundaries_and_can_split_at_phone_cut(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mv_dir = self._workspace(root)
+            self._prepare(root, mv_dir)
+            htk = mv_dir / "work" / "test.lab"
+            htk.write_text("1000123 2000123 s\n2000123 2100123 AP\n2100123 4000123 a\n"
+                           "4000123 5000123 SP\n5000123 6000123 ts\n6000123 8000123 u\n", encoding="utf-8")
+            with patch.object(common, "project_root", return_value=root):
+                candidate = build_sofa_candidate(mv_dir, htk)
+            sidecar_path = mv_dir / "review/alignment/sofa-line-phones.json"
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            lines = sidecar["lines"]
+            self.assertEqual(4, sidecar["phone_count"])
+            self.assertEqual(["s", "a", "ts", "u"], [phone["phone"] for line in lines for phone in line["phones"]])
+            self.assertEqual([(c.start, c.end) for c in load_cues(candidate)],
+                             [(line["start"], line["end"]) for line in lines])
+            self.assertEqual(1000123, lines[0]["phones"][0]["htk_start"])
+            parts = split_phone_line(lines[0], [1], [2])
+            self.assertEqual([("最初", 0.1, 0.2), ("の一行", 0.21, 0.4)],
+                             [(p["source_text"], p["start"], p["end"]) for p in parts])
+            self.assertEqual(sidecar, json.loads(sidecar_path.read_text(encoding="utf-8")))
+            with self.assertRaises(ValueError):
+                split_phone_line(lines[0], [0])
+
+    def test_candidate_check_reports_vocal_silence_and_rejects_tampered_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mv_dir = self._workspace(root, with_master=True)
+            self._prepare(root, mv_dir)
+            review = mv_dir / "review/alignment"
+            (review / "preflight-sofa.md").write_text("passed", encoding="utf-8")
+            htk = mv_dir / "work" / "test.lab"
+            htk.write_text("10000000 28000000 s\n28000000 39000000 a\n"
+                           "60000000 68000000 ts\n68000000 80000000 u\n", encoding="utf-8")
+            with wave.open(str(mv_dir / "work/vocals.wav"), "wb") as wav:
+                wav.setparams((1, 2, 1000, 0, "NONE", "not compressed"))
+                voiced, quiet = b"\x00\x20" * 1000, b"\x00\x00" * 1000
+                wav.writeframes(quiet * 2 + voiced * 2 + quiet * 2 + voiced * 2)
+            with patch.object(common, "project_root", return_value=root):
+                candidate = build_sofa_candidate(mv_dir, htk)
+                before = candidate.read_bytes()
+                report = validate_alignment_candidates(mv_dir).read_text(encoding="utf-8")
+                self.assertEqual(before, candidate.read_bytes())
+                self.assertIn("silence_overlap_anomalies　checked", report)
+                self.assertIn("第1句 1.000–3.900s", report)
+                self.assertIn("start_in_silence", report)
+                self.assertNotIn("第2句", report)
+                sidecar_path = review / "sofa-line-phones.json"
+                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                sidecar["lines"][0]["phones"][0]["phone"] = "n"
+                sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "句内音素侧车.*不一致"):
+                    validate_alignment_candidates(mv_dir)
 
     def test_sofa_candidate_rejects_unknown_body_phone(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
