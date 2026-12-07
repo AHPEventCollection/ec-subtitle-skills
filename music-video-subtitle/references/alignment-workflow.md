@@ -2,7 +2,7 @@
 
 ## 官方字幕优先分支
 
-进入本页前先完成[片源画面歌词检查](source-picture-lyrics.md)。有成体系可用画面歌词时直接采用，已可靠的正文、断句和显示时间不再进入本页的歌词搜索、分离或SOFA；本页仅处理仍缺少可用字幕的部分
+进入本页前先完成[片源画面歌词检查](source-picture-lyrics.md)。固定位置硬字幕沿用逐帧核定的正文、断句和显示边界；其他特效字幕，特别是动态文字，仍以声音制作时间轴，可以进入分离人声与SOFA流程。混合路线逐条记录依据，不用机器时间覆盖已核定固定硬字幕，也不把动画入画或退场时间当作演唱边界
 
 1. 取得片源后先检查平台人工制作的官方原文字幕
 2. 有官方字幕时运行`official-subtitle-prepare`，冻结官方原文正文和顺序，以逐事件时间作为可复核的初始轴
@@ -35,19 +35,20 @@
 ### 执行步骤
 
 1. 建立单支`workspace/mvs/<mv-id>/`工作区并取得片源
-2. 确认不存在人工制作的官方字幕
-3. 取得日中歌词并核对正文顺序、重复、改词和语气词；接受网易云无时间标签正文，不将其误判为空歌词，不伪造时间，也不因正确歌曲缺中文而采用其他歌曲
-4. 精修前由执行者分析整曲段落、重复乐句和演唱关系，写入`review/structure/整曲结构.txt`；常用词由`references/common-readings.tsv`处理，逐曲例外只写稀疏`lyrics/pronunciation-overrides.tsv`
-5. 运行`build-candidate`，自动完成真实doctor、无时间输入、最多12帧非阻塞画面抽样、15秒分离样本、完整人声、SOFA、AP/SP转换和结构验证
-6. `pronunciation-review.tsv`仍有真实疑点、人声分离失败或SOFA正文音素不一致时停止，修正后原命令续跑
-7. 候选固定写入`review/alignment/candidates/`，不生成硬字幕，不修改人工`master.ass`
-8. Whisper不带歌词提示、LRC时间、人工字幕时间或时间窗口运行，只用于MC、自然口语或明确实验
-9. `song.lab`已是无时间的最终日语音素序列，SOFA必须使用`NoneG2P`原样读取，不得再用词典G2P重新解析
-10. 首次ASR/SOFA对齐只允许使用音频事件限制搜索范围，不允许使用LRC、VTT或人工字幕时间替代本片定位；保留不可变初稿，后续用来独立交叉检查，不能用复制后的候选验证自身
-11. 按[歌曲结构与乐句复用](structure-timing.md)建立整曲完整分组及变体，默认reference=no；把每遍独立SOFA与可靠音频锚点交给现有编辑器并列查看和预览平均建议，保留自己的歌词、翻译及人工修改
-12. 默认按[编辑器交接](editor-handoff.md)向现有工具提供完整视频、同名校对ASS和波形，保存回读后检查整曲候选；用户明确确认后，才用`build-subtitle --candidate`建立`subtitle/master.ass`，不另加参考段审批
-13. 用户只确认候选时，建立并审定`master.ass`后进入正式样式预览并停下检查
-14. 用户确认候选并同时明确要求直接出片时，运行`finish`连续完成`build-subtitle`、`style`、`preview`、`render`和`validate`，不再增加第二次确认；真实异常仍立即停止
+2. 确认目标部分缺少可复用的官方字幕时间，或前置画面检查已将其划为按声音对齐的特效段；固定硬字幕沿用逐帧结果
+3. 取得日中歌词并核对正文顺序、重复、改词和语气词；接受网易云无时间标签正文，不将其误判为空歌词，不伪造时间，也不因正确歌曲缺中文而采用其他歌曲。网易云缺中文或中文不全时，`lyrics`自动运行`lyrics-prepare`生成去时间戳的纯文本`lyrics/translation.tsv`（已有`original.lrc`也可手动运行`lyrics-prepare`）；直接编辑该本地待译表补齐`chinese`列后运行`lyrics-apply --mv-dir <mv-dir> --translation-model "<实际模型名>"`输出无时间戳`lyrics/chinese.lrc`并登记来源，禁止另存带录音室时间戳的中文LRC
+4. 交接记录只写客观文件事实与缺项（如“已生成`lyrics/translation.tsv`，待填写`chinese`列后运行`lyrics-apply`”），不得把“需用户重新粘贴或上传歌词”写入交接文件；本地原文或待译表已落盘时直接基于该文件继续
+5. 精修前由执行者分析整曲段落、重复乐句和演唱关系，写入`review/structure/整曲结构.txt`；常用词由`references/common-readings.tsv`处理，逐曲例外只写稀疏`lyrics/pronunciation-overrides.tsv`
+6. 运行`build-candidate`，自动完成真实doctor、无时间输入、最多12帧非阻塞画面抽样、15秒分离样本、完整人声、SOFA、AP/SP转换和结构验证
+7. `pronunciation-review.tsv`仍有真实疑点、人声分离失败或SOFA正文音素不一致时停止，修正后原命令续跑
+8. 候选固定写入`review/alignment/candidates/`，不生成硬字幕，不修改人工`master.ass`
+9. Whisper不带歌词提示、LRC时间、人工字幕时间或时间窗口运行，只用于MC、自然口语或明确实验
+10. `song.lab`已是无时间的最终日语音素序列，SOFA必须使用`NoneG2P`原样读取，不得再用词典G2P重新解析
+11. 首次ASR/SOFA对齐只允许使用音频事件限制搜索范围，不允许使用LRC、VTT或人工字幕时间替代本片定位；保留不可变初稿，后续用来独立交叉检查，不能用复制后的候选验证自身
+12. 按[歌曲结构与乐句复用](structure-timing.md)建立整曲完整分组及变体，默认reference=no；把每遍独立SOFA与可靠音频锚点交给现有编辑器并列查看和预览平均建议，保留自己的歌词、翻译及人工修改
+13. 默认按[编辑器交接](editor-handoff.md)向现有工具提供完整视频、同名校对ASS和波形，保存回读后检查整曲候选；用户明确确认后，才用`build-subtitle --candidate`建立`subtitle/master.ass`，不另加参考段审批
+14. 用户只确认候选时，建立并审定`master.ass`后进入正式样式预览并停下检查
+15. 用户确认候选并同时明确要求直接出片时，运行`finish`连续完成`build-subtitle`、`style`、`preview`、`render`和`validate`，不再增加第二次确认；真实异常仍立即停止
 
 ## 固定文件
 

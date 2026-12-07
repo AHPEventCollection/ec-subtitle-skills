@@ -4,7 +4,7 @@
 
 ## 官方字幕优先与歌词回退
 
-用户指定官方中文字幕时，核实其为人工上传轨而非自动翻译，按原唱语言轨逐事件比对。中文与原文的起止时间和事件数一致时，直接填入`translation.tsv`和`chinese.tsv`并保留官方文本，不调用模型改译、不查询网易云；不一致时先解决分句映射。用`chinese-source --kind official`在工程记录`中文歌词来源：官方YouTube中文字幕`，公开正文改写为`油管自带官中字幕`，不列来源字段名及使用模型行；技能署名带实际制作时的版本，按[publish-copy-format.md](publish-copy-format.md)执行，保留原始字幕和核对证据，再运行`official-subtitle-build`。用户明确授权确认官方中字后直接出片时，核实后执行`finish`
+用户指定官方中文字幕时，核实其为人工上传轨而非自动翻译，按原唱语言轨逐事件比对。中文与原文的起止时间和事件数一致时，直接填入`translation.tsv`和`chinese.tsv`并保留官方文本，不调用模型改译、不查询网易云；不一致时先解决分句映射。用`chinese-source --kind official`在工程记录`中文歌词来源：官方YouTube中文字幕`，公开正文改写为`官方自带中字`，不列来源字段名及使用模型行；技能署名带实际制作时的版本，按[publish-copy-format.md](publish-copy-format.md)执行，保留原始字幕和核对证据，再运行`official-subtitle-build`。用户明确授权确认官方中字后直接出片时，核实后执行`finish`
 
 下载命令固定调用系统共享`ytdlp-global`，由全局入口统一解析`yt-dlp`、`yt-dlp-ejs`、JS运行时、FFmpeg、缓存、认证和客户端策略。项目只请求SDR优先、最高4320p、MKV、页面缩略图及人工字幕侧文件，不使用`--write-auto-subs`。下载结束后自动检查`source/`中的任意语言的官方VTT、SRT、ASS或SSA
 
@@ -40,7 +40,7 @@ python -B $pipeline build-subtitle --mv-dir $mvDir --candidate "$mvDir\review\al
 
 官方一句对应网易云连续2至3句时，完整日文归一化一致才合并各句中文；缺少任一句译文则保持待补，不接受半句。仅空格、换行或标点整理仍署名网易云，不计为模型翻译。`official-subtitle-build`在源视频存在时自动生成完整源视频与同名SRT的候选预览配对，无需另行调用预览辅助函数
 
-`official-subtitle-apply`完整输入接受`line`和`chinese`两列，按行号回填并保留已审定时间。中文全部来自高置信网易云匹配时署名网易云；存在网易云未覆盖或改译行时必须填写实际模型名并署名混合来源或翻译模型。模型名必须来自本次实际运行环境，不得照抄示例或猜测。`official-subtitle-build`逐条验证冻结的行号、原文正文和顺序，同时允许有审计的时间修订；中文必须齐全，时间必须为正且零重叠。先人工复核语义、重复段落和早晚入点，再将候选提升为`master.ass`
+`official-subtitle-apply`完整输入接受`line`和`chinese`两列，按行号回填并保留已审定时间。中文全部来自高置信网易云匹配时署名网易云；存在网易云未覆盖或改译行时必须填写实际模型名并在工程记录混合来源或翻译模型，公开来源只写实际采用的中文渠道，自行翻译无外部中文时省略来源行。模型名必须来自本次实际运行环境，不得照抄示例或猜测。`official-subtitle-build`逐条验证冻结的行号、原文正文和顺序，同时允许有审计的时间修订；中文必须齐全，时间必须为正且零重叠。先人工复核语义、重复段落和早晚入点，再将候选提升为`master.ass`
 
 发现多份官方字幕或语言无法确认时停止自动选择，使用`official-subtitle-prepare --subtitle <source内字幕路径>`明确指定。自动生成字幕只作参考，不属于本工序的官方字幕
 
@@ -54,16 +54,9 @@ python -B $pipeline lyrics --mv-dir $mvDir
 
 只有100%覆盖的双语结果才自动继续，并写入`lyrics/original.lrc`、`lyrics/chinese.lrc`和`lyrics/lookup.md`。网易云没有可用结果时固定生成`lyrics/fallback-search.md`，依次使用UtaTen和TuneCore Japan，按“艺人加完整歌名→完整歌名→可辨识首句”的方式搜索并保存采用URL。查询不完整时保留候选审计，直接核对正文并补齐`chinese.lrc`
 
-网易云完整双语歌词被采用时，`lyrics`或官方字幕匹配工序写入`subtitle/chinese-source.txt`，公开署名固定为`中文歌词来源：网易云音乐`。部分采用网易云中文、部分由模型补译时署名`中文歌词来源：网易云音乐、翻译模型（<实际模型名>）`。网易云只提供日文、中文由模型补译，或从UtaTen、TuneCore Japan取得日文后由模型翻译时，运行：
+中文来源与翻译记录继续通过`chinese-source`和官方字幕工序保存到`subtitle/chinese-source.txt`，保留实际渠道、采用范围和模型。自行翻译时仍使用`--kind translation-model --model "<实际模型名>"`保存工程证据；其他中文渠道使用`--kind channel --channel "<真实渠道>"`
 
-```powershell
-python -B $pipeline chinese-source --mv-dir $mvDir --kind translation-model --model "<本次实际模型名>"
-```
-
-此时公开署名固定为`中文歌词来源：翻译模型（<实际模型名>）`
-
-上面的混合来源是候选工序的自动记录；发布前按[MV文案格式](publish-copy-format.md)核定中文主体。主体来自网易云、模型只做少量补译或改译时，保留翻译修改记录，用`chinese-source --mv-dir <mv-dir> --kind netease`将公开来源改为仅网易云，再生成文案；不因模型参与校对就公开署名翻译模型
-
+公开文案按[MV文案格式](publish-copy-format.md)转换，渠道中文写“中文歌词来源于云音乐”等，实际官方中字写“官方自带中字”，纯自行翻译省略来源行。模型名只按制作署名规则列出，不在歌词来源写模型翻译或混合模型署名
 没有官方字幕时日文歌词决定正文和顺序。网易云时间轴只作机器候选生成后的人工参考，不得进入Whisper、SOFA、Combined或内部切段。有官方字幕时允许把网易云时间换算为整段相对位置，用于重复句匹配和早晚入点提示，但仍不得直接替换现场版绝对时间。必须对照MV实际演唱检查改词、重复、语气词和间奏，ASR只提供口语或疑点窗口的音频证据，不替换歌词正文
 
 取源后先执行[片源画面歌词优先](source-picture-lyrics.md)，通过`source-visual-audit`覆盖全片抽帧初筛，再检查歌词覆盖与逐句切换。成体系可用的画面歌词直接提供正文、断句和显示时间，跳过不必要的外部歌词查询、人声分离和SOFA；不能等到`build-candidate`已经开始后才决定是否有画面字幕。其内部每20秒、最多12帧的旧抽样只作补充，不替代前置路线判断。网易云时间仍不得直接视为MV时间

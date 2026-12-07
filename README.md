@@ -21,7 +21,9 @@ MV和演唱会均先检查片源画面是否已有成体系歌词。可用时直
 
 ## 安装
 
-MV字幕Skill当前版本为`2.22.0`，演唱会Skill当前版本为`0.26.0`，两个Skill独立安装、独立使用
+MV字幕Skill当前版本为`2.23.0`，演唱会Skill当前版本为`0.26.0`，两个Skill独立安装、独立使用
+
+MV 2.23.0新增无时间戳本地待译表（`lyrics-prepare`/`lyrics-apply`）、画面硬字幕落地命令（`picture-lyrics-prepare`/`picture-lyrics-frames`/`picture-lyrics-build`）与仅中文叠加模式，并同步更新中文字幕渠道来源署名规则及归档音频增量索引
 
 演唱会0.26.0完善Whisper重叠窗口转写和MC改字保轴。演唱会0.26.0与MV 2.22.0均保存SOFA音素级时间证据，供人工复核
 

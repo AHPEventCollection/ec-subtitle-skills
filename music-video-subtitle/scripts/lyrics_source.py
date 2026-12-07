@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -9,14 +10,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from common import VERSION, read_required_text, write_text
+from chinese_source import record_chinese_source
+from common import VERSION, ensure_workspace, read_required_text, write_text
 
 
 DEFAULT_COOKIE_FILE = Path.home() / ".codex" / "secrets" / "netease.cookie.txt"
 USER_AGENT = f"music-video-subtitle/{VERSION}"
-LRC_LINE = re.compile(
-    r"\[(?P<minute>\d{2,3}):(?P<second>\d{2}(?:\.\d{1,3})?)\](?P<text>.*)"
+LRC_TAG = re.compile(
+    r"\[(?P<minute>\d{2,3}):(?P<second>\d{2})(?:[.:](?P<fraction>\d{1,3}))?\]"
 )
+LRC_LINE = re.compile(
+    r"^(?P<tags>(?:\[\d{2,3}:\d{2}(?:[.:]\d{1,3})?\])+)(?P<text>.*)$"
+)
+LYRICS_TRANSLATION_FIELDS = ("line", "original", "chinese")
 DASH_VARIANTS = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uff0d]")
 TRACK_NUMBER = re.compile(r"^\s*\d{1,3}\s*[.．、]\s*(?=[^\d\s])")
 METADATA = re.compile(
@@ -52,18 +58,25 @@ class Candidate:
     title_exact: bool = True
 
 
+def _parse_tag_ms(match: re.Match[str]) -> int:
+    fraction = match.group("fraction") or ""
+    milliseconds = int(fraction.ljust(3, "0")[:3]) if fraction else 0
+    return (
+        int(match.group("minute")) * 60 + int(match.group("second"))
+    ) * 1000 + milliseconds
+
+
 def parse_lrc(value: str | None) -> list[TimedLine]:
     lines: list[TimedLine] = []
     for raw_line in (value or "").splitlines():
-        match = LRC_LINE.match(raw_line.strip())
+        match = LRC_LINE.match(raw_line.strip().lstrip("\ufeff"))
         if not match:
             continue
-        timestamp = round(
-            (int(match.group("minute")) * 60 + float(match.group("second"))) * 1000
-        )
         text = match.group("text").strip()
-        if text:
-            lines.append(TimedLine(timestamp, text))
+        if not text:
+            continue
+        for tag in LRC_TAG.finditer(match.group("tags")):
+            lines.append(TimedLine(_parse_tag_ms(tag), text))
     return lines
 
 
@@ -482,3 +495,202 @@ def clean_workspace_artist(artist: str) -> str:
         "", artist.strip(), flags=re.IGNORECASE,
     )
     return value.strip() or artist.strip()
+
+
+def _write_translation_rows(path: Path, rows: list[dict[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=LYRICS_TRANSLATION_FIELDS,
+            delimiter="\t",
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def read_lyrics_translation(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少本地待译表：{path}")
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if not reader.fieldnames or not set(LYRICS_TRANSLATION_FIELDS).issubset(
+            reader.fieldnames
+        ):
+            raise ValueError(f"本地待译表缺少必需列（line/original/chinese）：{path}")
+        return [
+            {
+                "line": (row.get("line") or "").strip(),
+                "original": (row.get("original") or "").strip(),
+                "chinese": (row.get("chinese") or "").strip(),
+            }
+            for row in reader
+            if any((row.get(field) or "").strip() for field in LYRICS_TRANSLATION_FIELDS)
+        ]
+
+
+def _prefill_chinese_lines(
+    raw_original: str,
+    originals: list[str],
+    chinese_path: Path,
+) -> list[str]:
+    prefilled = [""] * len(originals)
+    if not chinese_path.is_file():
+        return prefilled
+    raw_chinese = chinese_path.read_text(encoding="utf-8-sig")
+    if has_complete_timing(raw_original) and has_complete_timing(raw_chinese):
+        timed_originals = lyric_lines(raw_original)
+        timed_chinese = lyric_lines(raw_chinese)
+        by_time = {line.timestamp: line.text for line in timed_chinese}
+        timestamps = set(by_time)
+        for index, line in enumerate(timed_originals):
+            matched = _nearest_timestamp(line.timestamp, timestamps)
+            if matched is not None:
+                prefilled[index] = by_time[matched]
+        return prefilled
+    plain_chinese = lyric_text(raw_chinese)
+    if len(plain_chinese) == len(originals):
+        return plain_chinese
+    return prefilled
+
+
+def prepare_lyrics_translation(
+    mv_dir: Path,
+    *,
+    original_path: Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    """Materialize a timestamp-free local TSV worksheet from lyrics/original.lrc."""
+    mv_dir = ensure_workspace(mv_dir)
+    lyrics_dir = mv_dir / "lyrics"
+    source = original_path.resolve() if original_path else lyrics_dir / "original.lrc"
+    if not source.is_file():
+        raise FileNotFoundError(f"缺少歌词原文文件：{source}")
+    raw_original = source.read_text(encoding="utf-8-sig")
+    originals = lyric_text(raw_original)
+    if not originals:
+        raise ValueError(f"歌词原文没有可用正文行：{source}")
+    target = lyrics_dir / "translation.tsv"
+    if target.is_file() and not overwrite:
+        existing = read_lyrics_translation(target)
+        if [row["original"] for row in existing] == originals:
+            return target
+        raise FileExistsError(
+            f"已有本地待译表且原文已变化，请先核对或传入--overwrite：{target}"
+        )
+    netease_backup = lyrics_dir / "netease-chinese.orig.lrc"
+    chinese_source_file = (
+        netease_backup if netease_backup.is_file() else lyrics_dir / "chinese.lrc"
+    )
+    prefilled = _prefill_chinese_lines(raw_original, originals, chinese_source_file)
+    rows = [
+        {"line": str(index), "original": original, "chinese": chinese}
+        for index, (original, chinese) in enumerate(
+            zip(originals, prefilled, strict=True), start=1
+        )
+    ]
+    _write_translation_rows(target, rows)
+    return target
+
+
+def apply_lyrics_translation(
+    mv_dir: Path,
+    *,
+    translation_model: str | None = None,
+    translations: Path | None = None,
+    source_kind: str | None = None,
+    channel: str | None = None,
+    allow_original_edit: bool = False,
+) -> Path:
+    """Validate lyrics/translation.tsv, write timestamp-free chinese.lrc, and record source."""
+    mv_dir = ensure_workspace(mv_dir)
+    lyrics_dir = mv_dir / "lyrics"
+    table_path = translations.resolve() if translations else lyrics_dir / "translation.tsv"
+    rows = read_lyrics_translation(table_path)
+    if not rows:
+        raise ValueError(f"本地待译表为空：{table_path}")
+    original_file = lyrics_dir / "original.lrc"
+    expected_originals: list[str] | None = None
+    if original_file.is_file():
+        expected_originals = lyric_text(original_file.read_text(encoding="utf-8-sig"))
+        if not allow_original_edit and len(rows) != len(expected_originals):
+            raise ValueError(
+                f"待译表行数（{len(rows)}）与original.lrc正文行数（{len(expected_originals)}）不一致"
+            )
+    cleaned_rows: list[dict[str, str]] = []
+    for index, row in enumerate(rows, start=1):
+        if row["line"] != str(index):
+            raise ValueError(f"待译表第{index}行行号非法：{row['line']}")
+        original = row["original"]
+        chinese = row["chinese"]
+        if not original:
+            raise ValueError(f"待译表第{index}行缺少原文")
+        if LRC_TAG.search(original):
+            raise ValueError(f"待译表第{index}行原文包含LRC时间标签，应保持纯文本")
+        if (
+            expected_originals is not None
+            and not allow_original_edit
+            and original != expected_originals[index - 1]
+        ):
+            raise ValueError(f"待译表第{index}行原文与original.lrc不一致")
+        if not chinese:
+            raise ValueError(f"待译表第{index}行缺少中文翻译")
+        if LRC_TAG.search(chinese):
+            raise ValueError(
+                f"待译表第{index}行中文包含LRC时间标签，不得沿用录音室LRC时间轴"
+            )
+        cleaned_rows.append({"line": str(index), "original": original, "chinese": chinese})
+
+    canonical_table = lyrics_dir / "translation.tsv"
+    _write_translation_rows(canonical_table, cleaned_rows)
+
+    chinese_file = lyrics_dir / "chinese.lrc"
+    netease_backup = lyrics_dir / "netease-chinese.orig.lrc"
+    if chinese_file.is_file() and not netease_backup.is_file():
+        existing_chinese = chinese_file.read_text(encoding="utf-8-sig")
+        if LRC_TAG.search(existing_chinese):
+            write_text(netease_backup, existing_chinese)
+
+    netease_reference_lines: list[str] = []
+    if original_file.is_file() and netease_backup.is_file():
+        raw_original = original_file.read_text(encoding="utf-8-sig")
+        netease_reference_lines = _prefill_chinese_lines(
+            raw_original,
+            [row["original"] for row in cleaned_rows],
+            netease_backup,
+        )
+    netease_used = sum(
+        bool(ref) and row["chinese"].strip() == ref.strip()
+        for row, ref in zip(cleaned_rows, netease_reference_lines)
+    )
+
+    if not original_file.is_file():
+        write_text(
+            original_file,
+            "\n".join(row["original"] for row in cleaned_rows) + "\n",
+        )
+    # Write clean, timestamp-free Chinese lines so downstream alignment never inherits studio LRC timing.
+    write_text(
+        chinese_file,
+        "\n".join(row["chinese"] for row in cleaned_rows) + "\n",
+    )
+
+    model_name = (translation_model or "").strip() or None
+    if source_kind:
+        record_chinese_source(mv_dir, source_kind, model=model_name, channel=channel)
+    elif channel:
+        record_chinese_source(mv_dir, "channel", channel=channel)
+    elif netease_used == len(cleaned_rows) and netease_used > 0 and not model_name:
+        record_chinese_source(mv_dir, "netease")
+    elif model_name:
+        kind = "hybrid" if netease_used > 0 else "translation-model"
+        record_chinese_source(mv_dir, kind, model=model_name)
+    else:
+        raise ValueError(
+            "缺少中文歌词来源，请传入--translation-model <实际模型名>，或通过--source-kind/--channel指定外部渠道"
+        )
+
+    production_model = mv_dir / "subtitle" / "production-model.txt"
+    if model_name and not production_model.is_file():
+        write_text(production_model, model_name + "\n")
+    return chinese_file

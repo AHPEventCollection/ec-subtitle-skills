@@ -16,6 +16,20 @@ from sofa_fixture import seed_sofa
 
 
 class DeliveryUpdates(unittest.TestCase):
+    def test_lyrics_source_channel_official_and_self_translation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "copy.txt"
+            for source, expected_source in (("网易云音乐", "中文歌词来源于云音乐"), ("官方自带中字", "官方自带中字"), ("", None)):
+                expected = credits("测试模型", "0.26.0", source, "测试片源", {})
+                if expected_source:
+                    self.assertIn(expected_source, expected)
+                else:
+                    self.assertEqual(len(expected), 2)
+                path.write_text("\n".join(expected), encoding="utf-8")
+                self.assertTrue(check(path, expected))
+            with self.assertRaises(ValueError):
+                credits("测试模型", "0.26.0", "翻译模型（测试模型）", "测试片源", {})
+
     def test_isolated_song_announcement_is_not_a_standalone_mc(self):
         from suggest_sections import speech_runs
         words = "本日のコンサートにお越しくださった皆様へ心より感謝を申し上げつつ次にお届けする新しい作品のタイトルをこの場で紹介させていただきます"

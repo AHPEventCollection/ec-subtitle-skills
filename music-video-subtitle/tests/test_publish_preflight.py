@@ -6,10 +6,51 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from chinese_source import OFFICIAL_CREDIT  # noqa: E402
 from publish_preflight import Post, check_posts, check_title_preference, parse_copy, preflight, resolve_copy  # noqa: E402
 
 
 class PublishPreflightTests(unittest.TestCase):
+    def test_configured_topic_evidence_is_required_for_delivery_and_separate_from_body(self):
+        from mv_pipeline import _copy_ready
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "fixture"
+            (root / "output").mkdir(parents=True)
+            (root / "subtitle").mkdir()
+            (root / "subtitle/chinese-source.txt").write_text(OFFICIAL_CREDIT, encoding="utf-8")
+            (root / "output/fixture.hardsub.v01.mp4").write_bytes(b"test video")
+            (root / "output/fixture.cover.v01.jpg").write_bytes(b"test cover")
+            (root / ".subtitle-publish.json").write_text(
+                '{"xiaohongshu_topic_evidence":{"count":2}}', encoding="utf-8",
+            )
+            copy = root / "output/fixture.publish-copy.v01.md"
+            body = "一段可发布的正文，用于核对话题依据只保留在审阅稿且正文不会包含表格内容。"
+            post = f"## 小红书\n标题：示例\n\n{body}\n{OFFICIAL_CREDIT}\n\n#Example #乐队\n"
+            head = "\n话题依据：\n|话题|累计数据|近期数据|关联度判断|\n|---|---|---|---|\n"
+            example = "|Example|浏览100|近期增量未知|艺人|\n"
+            band = "|乐队|浏览300|近期增量未知|所属类别|\n"
+            for evidence, expected in (
+                ("", "缺少逐项话题依据表"),
+                (head + example, "逐项同序"),
+                (head + band + example, "逐项同序"),
+                (head + example.replace("Example", "example") + band, "逐项同序"),
+                (head + example.replace("近期增量未知", "") + band, "填写四列"),
+                (head + example + band, None),
+            ):
+                with self.subTest(expected=expected, evidence=evidence):
+                    copy.write_text(post + evidence, encoding="utf-8")
+                    issues: list[str] = []
+                    preflight(root, issues_out=issues)
+                    self.assertEqual(_copy_ready(copy, OFFICIAL_CREDIT, ("## 小红书",), root), expected is None)
+                    if expected:
+                        self.assertTrue(any(expected in issue for issue in issues), issues)
+                    else:
+                        self.assertEqual(issues, [])
+                        section = parse_copy(post + evidence)["小红书"]
+                        self.assertTrue(section.body.endswith("#Example #乐队"))
+                        self.assertNotIn("累计数据", section.body)
+
     def test_chapters_and_notes_never_leak_into_platform_body_or_tags(self):
         chapters = "00:00 开场\n01:20 演唱\n03:45 结束"
         body = ("人工正文\n中文歌词来源：网易云音乐\n使用模型：测试模型（校对）"
@@ -28,6 +69,8 @@ class PublishPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "fixture"
             (root / "output").mkdir(parents=True)
+            (root / "subtitle").mkdir()
+            (root / "subtitle/production-model.txt").write_text("Example 2.1 Plus\n", encoding="utf-8")
             (root / "output/fixture.hardsub.v01.mp4").write_bytes(b"test video")
             (root / "output/fixture.cover.v01.jpg").write_bytes(b"test cover")
             copy = root / "output/fixture.publish-copy.v01.md"
@@ -35,7 +78,7 @@ class PublishPreflightTests(unittest.TestCase):
                              "\n章节评论：\n旧稿人工保留文字"):
                 with self.subTest(metadata=metadata):
                     text = "\n".join(
-                        f"## {platform}\n标题：标题\n正文：人工正文{metadata}\n"
+                        f"## {platform}\n标题：标题\n正文：人工正文\n使用模型：Example 2.1 Plus{metadata}\n"
                         for platform in ("微博", "小红书", "B站", "视频号")
                     )
                     copy.write_text(text, encoding="utf-8")
@@ -46,6 +89,65 @@ class PublishPreflightTests(unittest.TestCase):
                     self.assertNotIn("章节评论", report)
                     self.assertNotIn("制作署名缺少", report)
                     self.assertEqual(copy.read_text(encoding="utf-8"), text)
+
+    def test_release_checks_full_model_name_against_current_production_record(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "fixture"
+            (root / "output").mkdir(parents=True)
+            (root / "subtitle").mkdir()
+            (root / "output/fixture.hardsub.v01.mp4").write_bytes(b"test video")
+            (root / "output/fixture.cover.v01.jpg").write_bytes(b"test cover")
+            copy = root / "output/fixture.publish-copy.v01.md"
+            record = root / "subtitle/production-model.txt"
+            full_model = "Example 2.1 Plus"
+            good_credit = f"使用模型：{full_model}"
+            for recorded, credit, expected in (
+                ("", good_credit, "必须只含一行"),
+                (None, good_credit, "缺少 subtitle/production-model.txt"),
+                (full_model, "使用模型：Example 2", "B站：使用模型署名与本次制作记录不一致"),
+                (full_model, "", "B站：正文必须有且只有一条"),
+                (full_model, f"{good_credit}\n{good_credit}", "B站：正文必须有且只有一条"),
+                (full_model, good_credit, None),
+            ):
+                with self.subTest(recorded=recorded, credit=credit):
+                    if recorded is None:
+                        record.unlink(missing_ok=True)
+                    else:
+                        record.write_text(recorded + "\n", encoding="utf-8")
+                    content = (
+                        f"## 微博\n标题：标题\n正文：人工正文\n{good_credit}\n"
+                        f"## B站\n标题：标题\n正文：人工正文\n{credit}\n"
+                    )
+                    copy.write_text(content, encoding="utf-8")
+                    issues: list[str] = []
+                    preflight(root, issues_out=issues)
+                    if expected is None:
+                        self.assertEqual(issues, [])
+                    else:
+                        self.assertEqual(len(issues), 1)
+                        self.assertIn(expected, issues[0])
+                    self.assertEqual(copy.read_text(encoding="utf-8"), content)
+
+    def test_official_chinese_source_does_not_require_model_record(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "fixture"
+            (root / "output").mkdir(parents=True)
+            (root / "subtitle").mkdir()
+            (root / "output/fixture.hardsub.v01.mp4").write_bytes(b"test video")
+            (root / "output/fixture.cover.v01.jpg").write_bytes(b"test cover")
+            copy = root / "output/fixture.publish-copy.v01.md"
+            content = "## 微博\n标题：标题\n正文：人工正文\n油管自带官中字幕\n"
+            copy.write_text(content, encoding="utf-8")
+            issues: list[str] = []
+            preflight(root, issues_out=issues)
+            self.assertIn("缺少 subtitle/production-model.txt", issues[0])
+            (root / "subtitle/chinese-source.txt").write_text(OFFICIAL_CREDIT, encoding="utf-8")
+            issues = []
+            preflight(root, issues_out=issues)
+            self.assertEqual(issues, [])
+            copy.write_text(content + "使用模型：Example 2.1 Plus\n", encoding="utf-8")
+            preflight(root, issues_out=issues)
+            self.assertEqual(issues, ["微博：采用官方YouTube中文字幕时须省略使用模型行"])
 
     def test_mv_template_extracts_original_video_without_changing_body(self):
         text = """## B站

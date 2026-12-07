@@ -14,7 +14,7 @@ from alignment_workflow import (
     prepare_alignment,
     validate_alignment_candidates,
 )
-from chinese_source import OFFICIAL_CREDIT, read_chinese_source, record_chinese_source
+from chinese_source import matches_public_source, read_chinese_source, record_chinese_source
 from common import (
     VERSION,
     delivery_output,
@@ -33,7 +33,11 @@ from common import (
     write_text,
 )
 from delivery_copy import archive_workspace, verify_workspace_archive
-from lyrics_source import fetch_for_workspace
+from lyrics_source import (
+    apply_lyrics_translation,
+    fetch_for_workspace,
+    prepare_lyrics_translation,
+)
 from official_subtitle import (
     apply_official_translations,
     build_official_candidate,
@@ -42,6 +46,14 @@ from official_subtitle import (
     prepare_official_subtitle_if_present,
     validate_official_candidate,
     write_netease_reference_failure,
+)
+from picture_lyrics import (
+    build_picture_lyrics_candidate,
+    picture_display_mode,
+    picture_margin_v,
+    prepare_picture_lyrics,
+    sample_picture_lyrics_frames,
+    validate_picture_lyrics_candidate,
 )
 from runtime_manager import dispatch_script_in_profile
 from song_candidate import build_song_candidate, _sample_source_frames
@@ -206,11 +218,26 @@ def acquire_lyrics(mv_dir: Path, cookie_file: Path | None = None) -> Path:
     mv_dir = ensure_workspace(mv_dir)
     candidate = fetch_for_workspace(mv_dir, cookie_file)
     if candidate.coverage < 1.0 or not candidate.translation:
-        raise ValueError(
-            "已获取匹配歌曲的日文歌词并保留原文；中文缺失或对应关系未核验，请补齐并核对chinese.lrc后继续"
+        table = prepare_lyrics_translation(mv_dir)
+        print(
+            f"[MV] 已保存歌词原文并生成本地待译表：{table}；"
+            "直接在本地填写chinese列后运行lyrics-apply（不保留LRC时间标签）",
+            flush=True,
         )
+        return table
     record_chinese_source(mv_dir, "netease")
     return mv_dir / "lyrics" / "lookup.md"
+
+
+def _is_chinese_only_workspace(mv_dir: Path, subtitle: Path) -> bool:
+    if subtitle.suffix.casefold() in {".ass", ".ssa"} and subtitle.is_file():
+        if "; DisplayMode: chinese-only" in subtitle.read_text(encoding="utf-8-sig"):
+            return True
+    mode_file = mv_dir / "review" / "picture-lyrics" / "mode.txt"
+    return (
+        mode_file.is_file()
+        and mode_file.read_text(encoding="utf-8-sig").strip().lower() == "chinese-only"
+    )
 
 
 def acquire_official_lyrics_reference(
@@ -256,8 +283,14 @@ def build_subtitle(mv_dir: Path, candidate: Path) -> Path:
         raise FileNotFoundError("候选尚未通过alignment-validate")
     if candidate.name == "official-subtitle.srt":
         validate_official_candidate(mv_dir, candidate)
-    cues = load_cues(candidate)
-    write_text(destination, render_ass(cues, mv_dir.name))
+    allow_chinese_only = False
+    margin_v = 58
+    if candidate.name == "picture-lyrics.srt":
+        validate_picture_lyrics_candidate(mv_dir, candidate)
+        allow_chinese_only = picture_display_mode(mv_dir) == "chinese-only"
+        margin_v = picture_margin_v(mv_dir)
+    cues = load_cues(candidate, allow_chinese_only=allow_chinese_only)
+    write_text(destination, render_ass(cues, mv_dir.name, margin_v=margin_v))
     write_text(
         mv_dir / "subtitle" / "review.md",
         "\n".join(
@@ -295,15 +328,21 @@ def style_subtitle(mv_dir: Path, ffprobe_value: str | None = None) -> Path:
     )
     play_res_x, play_res_y = info.play_res
     output = mv_dir / "work" / f"{mv_dir.name}.styled.ass"
-    load_cues(subtitle)
+    allow_chinese_only = _is_chinese_only_workspace(mv_dir, subtitle)
+    loaded_cues = load_cues(subtitle, allow_chinese_only=allow_chinese_only)
     if subtitle.suffix.lower() == ".ass":
         # Preserve hand-edited ASS text, timing, styles and event overrides.
         content = subtitle.read_text(encoding="utf-8-sig")
         content = re.sub(r"(?m)^PlayResX:.*$", f"PlayResX: {play_res_x}", content)
         content = re.sub(r"(?m)^PlayResY:.*$", f"PlayResY: {play_res_y}", content)
     else:
-        content = render_ass(load_cues(subtitle), title,
-                             play_res_x=play_res_x, play_res_y=play_res_y)
+        content = render_ass(
+            loaded_cues,
+            title,
+            play_res_x=play_res_x,
+            play_res_y=play_res_y,
+            margin_v=picture_margin_v(mv_dir) if allow_chinese_only else 58,
+        )
         # One-time legacy migration; preserve the existing human source.
         write_text(mv_dir / "subtitle" / "master.ass", content)
     write_text(output, content)
@@ -399,7 +438,7 @@ def preview(
     styled = find_styled_ass(mv_dir)
     master = find_master_subtitle(mv_dir)
     _require_fresh(styled, [source, master], "标准ASS已过期，请先重新运行style")
-    cues = load_cues(master)
+    cues = load_cues(master, allow_chinese_only=_is_chinese_only_workspace(mv_dir, master))
     ffmpeg = resolve_binary("ffmpeg", ffmpeg_value)
     media = probe_media(source, ffprobe_value)
     duration = media.duration
@@ -927,11 +966,16 @@ def _copy_ready(
 ) -> bool:
     if not path.is_file():
         return False
-    from publish_preflight import check_title_preference, parse_copy
+    from publish_preflight import (
+        check_title_preference,
+        check_xiaohongshu_topic_evidence,
+        parse_copy,
+        publish_config,
+    )
 
     text = path.read_text(encoding="utf-8-sig").strip()
     publish_text = re.sub(
-        r"(?ms)^章节评论：.*?(?=^(?:标题|正文|话题|标签|原视频|转载链接|上一篇笔记ID|发布备注)：|^##\s|\Z)",
+        r"(?ms)^章节评论：.*?(?=^(?:标题|正文|话题|标签|原视频|转载链接|上一篇笔记ID|发布备注|话题依据)：|^##\s|\Z)",
         "", text,
     )
     # Statistics and production credits follow the editorial standard, not a
@@ -951,10 +995,14 @@ def _copy_ready(
     for index, (start, section) in enumerate(positions):
         body_start = start + len(section)
         body_end = positions[index + 1][0] if index + 1 < len(positions) else len(text)
-        credits = (source_credit, "油管自带官中字幕") if source_credit == OFFICIAL_CREDIT else (source_credit,)
-        if not any(credit in text[body_start:body_end] for credit in credits):
+        if not matches_public_source(source_credit, text[body_start:body_end]):
             return False
-    return not check_title_preference(mv_dir or path.parent.parent, parse_copy(text))
+    project = mv_dir or path.parent.parent
+    posts = parse_copy(text)
+    if "## 小红书" in sections and (post := posts.get("小红书")) is not None:
+        if check_xiaohongshu_topic_evidence(post, publish_config(project).get("xiaohongshu_topic_evidence")):
+            return False
+    return not check_title_preference(project, posts)
 
 
 def _write_versioned_cover(source: Path, destination: Path) -> None:
@@ -1003,7 +1051,7 @@ def stage_delivery(
         )
     if not _copy_ready(publish_source, source_credit, copy_sections, mv_dir):
         raise ValueError(
-            f"平台文案（{platform_label}）仍有占位内容、章节不完整或没有在每个平台注明中文歌词来源："
+            f"平台文案（{platform_label}）仍有占位内容、章节不完整、缺少中文歌词来源或话题依据未通过："
             + str(publish_source)
         )
     publish_destination = output / (f"{mv_dir.name}.publish-copy.v{version:02d}.md")
@@ -1085,6 +1133,7 @@ def delivery_status(mv_dir: Path) -> Path:
         publish_copy,
         source_credit,
         copy_sections,
+        mv_dir,
     )
     cover_ready = len(covers) == 1
     if cover_ready:
@@ -1140,6 +1189,7 @@ def delivery_check(mv_dir: Path) -> Path:
         publish_copy,
         source_credit,
         copy_sections,
+        mv_dir,
     )
     covers = [
         path
@@ -1154,7 +1204,7 @@ def delivery_check(mv_dir: Path) -> Path:
         )
     if incomplete_copy:
         raise ValueError(
-            "合并文案为空、仍有占位内容、缺少平台章节或未在每个平台注明中文歌词来源："
+            "合并文案为空、仍有占位内容、缺少平台章节、未注明中文歌词来源或话题依据未通过："
             + str(publish_copy)
         )
     with Image.open(covers[0]) as cover:
@@ -1229,6 +1279,60 @@ def build_parser() -> argparse.ArgumentParser:
     lyrics_parser.add_argument("--mv-dir", required=True, type=Path)
     lyrics_parser.add_argument("--netease-cookie-file", type=Path)
 
+    lyrics_prepare_parser = subparsers.add_parser(
+        "lyrics-prepare", help="从本地歌词原文生成无时间戳的lyrics/translation.tsv待译表"
+    )
+    lyrics_prepare_parser.add_argument("--mv-dir", required=True, type=Path)
+    lyrics_prepare_parser.add_argument("--original", type=Path)
+    lyrics_prepare_parser.add_argument("--overwrite", action="store_true")
+
+    lyrics_apply_parser = subparsers.add_parser(
+        "lyrics-apply", help="校验lyrics/translation.tsv，输出无时间戳chinese.lrc并登记中文来源"
+    )
+    lyrics_apply_parser.add_argument("--mv-dir", required=True, type=Path)
+    lyrics_apply_parser.add_argument("--translations", type=Path)
+    lyrics_apply_parser.add_argument("--translation-model")
+    lyrics_apply_parser.add_argument(
+        "--source-kind",
+        choices=("netease", "channel", "translation-model", "hybrid"),
+    )
+    lyrics_apply_parser.add_argument("--channel")
+    lyrics_apply_parser.add_argument("--allow-original-edit", action="store_true")
+
+    pic_prepare_parser = subparsers.add_parser(
+        "picture-lyrics-prepare", help="基于本地待译表建立画面歌词时间表，不带入LRC录音室轴"
+    )
+    pic_prepare_parser.add_argument("--mv-dir", required=True, type=Path)
+    pic_prepare_parser.add_argument("--from-candidate", type=Path)
+    pic_prepare_parser.add_argument(
+        "--display-mode",
+        choices=("chinese-only", "bilingual"),
+        default="chinese-only",
+    )
+    pic_prepare_parser.add_argument("--overwrite", action="store_true")
+
+    pic_frames_parser = subparsers.add_parser(
+        "picture-lyrics-frames", help="按时间区间或timeline边界加密抽帧，用于核对画面硬字幕切换点"
+    )
+    pic_frames_parser.add_argument("--mv-dir", required=True, type=Path)
+    pic_frames_parser.add_argument("--start")
+    pic_frames_parser.add_argument("--end")
+    pic_frames_parser.add_argument("--step", type=float, default=0.5)
+    pic_frames_parser.add_argument("--window", type=float, default=0.5)
+    pic_frames_parser.add_argument("--lines")
+    pic_frames_parser.add_argument("--ffmpeg")
+    pic_frames_parser.add_argument("--ffprobe")
+
+    pic_build_parser = subparsers.add_parser(
+        "picture-lyrics-build", help="校验画面歌词时间表并输出picture-lyrics.srt候选与检查报告"
+    )
+    pic_build_parser.add_argument("--mv-dir", required=True, type=Path)
+    pic_build_parser.add_argument(
+        "--display-mode",
+        choices=("chinese-only", "bilingual"),
+    )
+    pic_build_parser.add_argument("--margin-v", type=int)
+
     official_prepare_parser = subparsers.add_parser("official-subtitle-prepare")
     official_prepare_parser.add_argument("--mv-dir", required=True, type=Path)
     official_prepare_parser.add_argument("--subtitle", type=Path)
@@ -1262,9 +1366,10 @@ def build_parser() -> argparse.ArgumentParser:
     chinese_source_parser.add_argument(
         "--kind",
         required=True,
-        choices=("official", "netease", "translation-model"),
+        choices=("official", "netease", "channel", "translation-model", "hybrid"),
     )
     chinese_source_parser.add_argument("--model")
+    chinese_source_parser.add_argument("--channel")
 
     alignment_prepare_parser = subparsers.add_parser("alignment-prepare")
     alignment_prepare_parser.add_argument("--mv-dir", required=True, type=Path)
@@ -1394,6 +1499,8 @@ def main(argv: list[str] | None = None) -> int:
         "import-source": ("media", "base"),
         "waveform": ("media", "base"),
         "source-visual-audit": ("media", "base"),
+        "picture-lyrics-frames": ("media", "base"),
+        "picture-lyrics-build": ("media", "base"),
         "style": ("media", "base"),
         "preview": ("media", "base"),
         "finish": ("media", "base"),
@@ -1433,6 +1540,45 @@ def main(argv: list[str] | None = None) -> int:
             result = generate_preview_waveform(args.mv_dir, refresh=args.refresh)
         elif args.action == "lyrics":
             result = acquire_lyrics(args.mv_dir, args.netease_cookie_file)
+        elif args.action == "lyrics-prepare":
+            result = prepare_lyrics_translation(
+                args.mv_dir,
+                original_path=args.original,
+                overwrite=args.overwrite,
+            )
+        elif args.action == "lyrics-apply":
+            result = apply_lyrics_translation(
+                args.mv_dir,
+                translation_model=args.translation_model,
+                translations=args.translations,
+                source_kind=args.source_kind,
+                channel=args.channel,
+                allow_original_edit=args.allow_original_edit,
+            )
+        elif args.action == "picture-lyrics-prepare":
+            result = prepare_picture_lyrics(
+                args.mv_dir,
+                from_candidate=args.from_candidate,
+                display_mode=args.display_mode,
+                overwrite=args.overwrite,
+            )
+        elif args.action == "picture-lyrics-frames":
+            result = sample_picture_lyrics_frames(
+                args.mv_dir,
+                start=args.start,
+                end=args.end,
+                step=args.step,
+                window=args.window,
+                lines=args.lines,
+                ffmpeg_value=args.ffmpeg,
+                ffprobe_value=args.ffprobe,
+            )
+        elif args.action == "picture-lyrics-build":
+            result = build_picture_lyrics_candidate(
+                args.mv_dir,
+                display_mode=args.display_mode,
+                margin_v=args.margin_v,
+            )
         elif args.action == "official-subtitle-prepare":
             result = prepare_official_route(
                 args.mv_dir,
@@ -1457,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.edits,
             )
         elif args.action == "chinese-source":
-            result = record_chinese_source(args.mv_dir, args.kind, args.model)
+            result = record_chinese_source(args.mv_dir, args.kind, args.model, args.channel)
         elif args.action == "alignment-prepare":
             result = prepare_alignment(args.mv_dir)
         elif args.action == "alignment-preflight":

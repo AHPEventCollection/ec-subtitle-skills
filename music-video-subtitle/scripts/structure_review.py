@@ -140,6 +140,8 @@ def rhythm_structure(mv_dir: Path, candidate: Path) -> Path:
 
 
 def validate_structure_promotion(mv_dir: Path, candidate: Path) -> None:
+    if candidate.name == "picture-lyrics.srt":
+        return
     output = mv_dir / "review" / "structure"
     if not (output / "start.md").exists() and not (output / "candidate-source.txt").exists():
         return

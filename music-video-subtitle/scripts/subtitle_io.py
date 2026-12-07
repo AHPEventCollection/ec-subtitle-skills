@@ -73,8 +73,12 @@ def _is_japanese(value: str) -> bool:
     return any("\u3040" <= character <= "\u30ff" for character in value)
 
 
-def _bilingual(lines: list[str]) -> tuple[str, str]:
+def _bilingual(
+    lines: list[str], *, allow_chinese_only: bool = False
+) -> tuple[str, str]:
     cleaned = [_clean_line(line) for line in lines if _clean_line(line)]
+    if allow_chinese_only and len(cleaned) == 1:
+        return cleaned[0], ""
     if len(cleaned) != 2:
         raise ValueError("每条字幕必须恰好包含中文和原文两行")
     first, second = cleaned
@@ -83,7 +87,7 @@ def _bilingual(lines: list[str]) -> tuple[str, str]:
     return first, second
 
 
-def parse_srt(path: Path) -> list[Cue]:
+def parse_srt(path: Path, *, allow_chinese_only: bool = False) -> list[Cue]:
     text = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
     cues: list[Cue] = []
     for block in re.split(r"\n\s*\n", text.strip()):
@@ -101,7 +105,9 @@ def parse_srt(path: Path) -> list[Cue]:
         match = SRT_TIME.fullmatch(lines[time_index].strip())
         assert match is not None
         body = "\n".join(lines[time_index + 1 :]).replace(r"\N", "\n")
-        chinese, japanese = _bilingual(body.splitlines())
+        chinese, japanese = _bilingual(
+            body.splitlines(), allow_chinese_only=allow_chinese_only
+        )
         cues.append(
             Cue(
                 _srt_seconds(match.group("start")),
@@ -110,19 +116,23 @@ def parse_srt(path: Path) -> list[Cue]:
                 japanese,
             )
         )
-    return validate_cues(cues)
+    return validate_cues(cues, allow_chinese_only=allow_chinese_only)
 
 
-def parse_ass(path: Path) -> list[Cue]:
+def parse_ass(path: Path, *, allow_chinese_only: bool = False) -> list[Cue]:
+    raw_text = path.read_text(encoding="utf-8-sig")
+    chinese_only = allow_chinese_only or "; DisplayMode: chinese-only" in raw_text
     cues: list[Cue] = []
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
+    for line in raw_text.splitlines():
         if not line.startswith("Dialogue:"):
             continue
         fields = line.split(",", 9)
         if len(fields) != 10:
             raise ValueError("ASS Dialogue字段不足")
         body = fields[9].replace(r"\N", "\n").replace(r"\n", "\n")
-        chinese, japanese = _bilingual(body.splitlines())
+        chinese, japanese = _bilingual(
+            body.splitlines(), allow_chinese_only=chinese_only
+        )
         cues.append(
             Cue(
                 _ass_seconds(fields[1]),
@@ -131,29 +141,37 @@ def parse_ass(path: Path) -> list[Cue]:
                 japanese,
             )
         )
-    return validate_cues(cues)
+    return validate_cues(cues, allow_chinese_only=chinese_only)
 
 
-def load_cues(path: Path) -> list[Cue]:
+def load_cues(path: Path, *, allow_chinese_only: bool = False) -> list[Cue]:
     suffix = path.suffix.lower()
     if suffix == ".srt":
-        return parse_srt(path)
+        return parse_srt(path, allow_chinese_only=allow_chinese_only)
     if suffix in {".ass", ".ssa"}:
-        return parse_ass(path)
+        return parse_ass(path, allow_chinese_only=allow_chinese_only)
     raise ValueError("审定字幕只支持SRT、ASS或SSA")
 
 
-def validate_cues(cues: list[Cue]) -> list[Cue]:
+def validate_cues(
+    cues: list[Cue], *, allow_chinese_only: bool = False
+) -> list[Cue]:
     if not cues:
         raise ValueError("审定字幕没有可用事件")
+    has_japanese = any(bool(cue.japanese) for cue in cues)
     previous_end = -1.0
     for index, cue in enumerate(cues, start=1):
         if cue.start < 0 or cue.end <= cue.start:
             raise ValueError(f"第{index}条字幕时间非法")
         if cue.start < previous_end - 0.001:
             raise ValueError(f"第{index}条字幕与上一条重叠")
-        if not cue.chinese or not cue.japanese:
+        if not cue.chinese:
             raise ValueError(f"第{index}条字幕缺少译文")
+        if not cue.japanese:
+            if not allow_chinese_only:
+                raise ValueError(f"第{index}条字幕缺少译文")
+            if has_japanese:
+                raise ValueError(f"第{index}条字幕混用双语与单语格式")
         previous_end = cue.end
     return cues
 
@@ -221,16 +239,14 @@ def _srt_time(seconds: float) -> str:
 def render_srt(cues: list[Cue]) -> str:
     blocks = []
     for index, cue in enumerate(cues, start=1):
-        blocks.append(
-            "\n".join(
-                [
-                    str(index),
-                    f"{_srt_time(cue.start)} --> {_srt_time(cue.end)}",
-                    cue.chinese,
-                    cue.japanese,
-                ]
-            )
-        )
+        lines = [
+            str(index),
+            f"{_srt_time(cue.start)} --> {_srt_time(cue.end)}",
+            cue.chinese,
+        ]
+        if cue.japanese:
+            lines.append(cue.japanese)
+        blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n"
 
 
@@ -269,9 +285,18 @@ def render_ass(
     *,
     play_res_x: int = 1920,
     play_res_y: int = 1080,
+    margin_v: int = 58,
 ) -> str:
+    chinese_only = bool(cues) and all(not cue.japanese for cue in cues)
+    mode_comment = "\n; DisplayMode: chinese-only" if chinese_only else ""
+    style_line = (
+        f"Style: ChineseOnly,Microsoft YaHei,80,&H007AD7FF,&H0000FFFF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,{margin_v},1"
+        if chinese_only
+        else f"Style: Bilingual,Microsoft YaHei,57,&H00FFFFFF,&H0000FFFF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,{margin_v},1"
+    )
+    style_name = "ChineseOnly" if chinese_only else "Bilingual"
     header = f"""[Script Info]
-; Generated by music-video-subtitle v{VERSION}
+; Generated by music-video-subtitle v{VERSION}{mode_comment}
 Title: {title}
 ScriptType: v4.00+
 PlayResX: {play_res_x}
@@ -282,7 +307,7 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Bilingual,Microsoft YaHei,57,&H00FFFFFF,&H0000FFFF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,58,1
+{style_line}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -290,16 +315,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: list[str] = []
     for cue in cues:
         chinese = _escape(cue.chinese)
-        japanese = _escape(cue.japanese)
         chinese_scale = horizontal_scale(cue.chinese, 38)
-        japanese_scale = horizontal_scale(cue.japanese, 56)
-        text = (
-            f"{{\\fnMicrosoft YaHei\\fs80\\fscx{chinese_scale}\\c&H007AD7FF&}}{chinese}"
-            r"\N"
-            f"{{\\fnYu Gothic\\fs57\\fscx{japanese_scale}\\c&H00FFFFFF&}}{japanese}"
-        )
+        if chinese_only:
+            text = f"{{\\fnMicrosoft YaHei\\fs80\\fscx{chinese_scale}\\c&H007AD7FF&}}{chinese}"
+        else:
+            japanese = _escape(cue.japanese)
+            japanese_scale = horizontal_scale(cue.japanese, 56)
+            text = (
+                f"{{\\fnMicrosoft YaHei\\fs80\\fscx{chinese_scale}\\c&H007AD7FF&}}{chinese}"
+                r"\N"
+                f"{{\\fnYu Gothic\\fs57\\fscx{japanese_scale}\\c&H00FFFFFF&}}{japanese}"
+            )
         events.append(
             f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},"
-            f"Bilingual,,0,0,0,,{text}"
+            f"{style_name},,0,0,0,,{text}"
         )
     return header + "\n".join(events) + "\n"
