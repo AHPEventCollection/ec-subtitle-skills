@@ -146,6 +146,7 @@ class StartPreflightTests(unittest.TestCase):
                 result = acquire_source(mv_dir, "https://www.bilibili.com/video/BV1rMSwzJECS/")
 
             self.assertEqual("all,-live_chat,-danmaku", captured[captured.index("--sub-langs") + 1])
+            self.assertNotIn("--require-vod", captured)
             self.assertEqual("bilibili", result.facts["platform"])
             self.assertEqual("", result.facts["artist"])
             self.assertEqual("normal", result.facts["subtitle_status"])

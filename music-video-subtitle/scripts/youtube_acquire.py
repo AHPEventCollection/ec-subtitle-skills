@@ -424,7 +424,7 @@ def acquire_source(
         "--container",
         "mkv",
         "--prefer-sdr",
-        "--require-vod",
+        *(["--require-vod"] if source_ref.platform != "bilibili" else []),
         "--stall-timeout",
         "90",
         "--write-thumbnail",
