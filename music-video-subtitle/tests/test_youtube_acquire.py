@@ -13,10 +13,21 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = SKILL_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from youtube_acquire import _global_downloader_command, _run_download, acquire_source
+from youtube_acquire import _error_class, _global_downloader_command, _run_download, acquire_source
 
 
 class YouTubeAcquireTests(unittest.TestCase):
+    def test_final_result_overrides_earlier_anonymous_authentication(self):
+        for status, tail, expected in (
+            ("download-failed", "unable to download video data: HTTP Error 403", "client-or-challenge"),
+            ("download-failed", "connection reset", "download-failed"),
+            ("rate-limited", "", "rate-limited"),
+            ("authentication-required", "", "authentication-required"),
+        ):
+            output = "ERROR: Sign in to confirm\n" + json.dumps(
+                {"operation": "download", "status": status, "output_tail": tail})
+            self.assertEqual(_error_class(output), expected)
+
     def test_global_downloader_uses_powershell_entry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -125,6 +136,29 @@ class YouTubeAcquireTests(unittest.TestCase):
             evidence = json.loads(result.evidence.read_text(encoding="utf-8"))
             self.assertEqual("ytdlp-global-auto", evidence["selected_strategy"])
             self.assertEqual("anonymous", evidence["authentication"])
+
+    def test_verified_video_missing_declared_sidecar_keeps_media_and_flags_review(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mv_dir = root / "workspace" / "mvs" / "fixture"
+
+            def fake_run(command, env):
+                result = self._success(command)
+                Path(command[command.index("--output") + 1]).with_name("source.ja.vtt").unlink()
+                result.stdout = ('ERROR: Did not get any data blocks\n'
+                                 '__YTDLP_GLOBAL_TRACKS__=["Japanese"]\n' + result.stdout)
+                return result
+
+            with (
+                patch("youtube_acquire.doctor_state", return_value=self._state(root)),
+                patch("youtube_acquire._global_downloader_command", return_value=self._wrapper(root)),
+                patch("youtube_acquire._stream_download", side_effect=fake_run) as run,
+            ):
+                result = acquire_source(mv_dir, "https://youtu.be/fixture")
+            self.assertTrue(result.media.is_file())
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(result.facts["subtitle_status"], "download-failed")
+            self.assertEqual(json.loads(result.evidence.read_text(encoding="utf-8"))["subtitle_error"], "empty-data")
 
     def test_empty_manual_subtitle_does_not_discard_downloaded_media(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

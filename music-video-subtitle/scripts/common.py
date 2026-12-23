@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-VERSION = "2.23.0"
+VERSION = "2.25.0"
 MP4_COPY_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 
@@ -28,6 +28,7 @@ class MediaInfo:
     audio_codec: str | None
     audio_channels: int | None
     audio_sample_rate: int | None
+    chapter_count: int = 0
 
     @property
     def hdr(self) -> bool:
@@ -226,7 +227,7 @@ def probe_media(source: Path, ffprobe_value: str | None = None) -> MediaInfo:
             "error",
             "-show_entries",
             (
-                "format=duration:"
+                "format=duration:chapter=id:"
                 "stream=index,codec_type,codec_name,width,height,avg_frame_rate,"
                 "pix_fmt,color_space,color_transfer,color_primaries,channels,sample_rate"
             ),
@@ -265,6 +266,7 @@ def probe_media(source: Path, ffprobe_value: str | None = None) -> MediaInfo:
     if duration <= 0 or width <= 0 or height <= 0:
         raise ValueError(f"媒体时长或尺寸非法：{source}")
     return MediaInfo(
+        chapter_count=sum(section.startswith("chapters.chapter") for section in parsed.sections()),
         duration=duration,
         width=width,
         height=height,

@@ -90,7 +90,7 @@ def load_phrases(path: Path, events: list[dict], duration: float) -> list[dict]:
         if row["reference"] == "yes":
             if row["group"] in references:
                 raise ValueError("同一乐句组只能选择一个参考，其他乐句可以另选参考")
-            if not row["evidence"]:
+            if not row["evidence"] or row["evidence"].endswith("待音频核对"):
                 raise ValueError("选择参考前须记录实际歌词和音频对应依据")
             references.add(row["group"])
         if row["voice_mode"] not in {"", "solo", "group", "unknown"}:
@@ -124,14 +124,32 @@ def pair_points(source: dict, target: dict, audio: dict) -> tuple[list[float], l
     key = (source["group"], source["occurrence"], target["occurrence"])
     if key in audio:
         a, b = audio[key]
-        return a, b, "audio_dtw"
+        return a, b, getattr(audio, "methods", {}).get(key, "audio_dtw")
     if len(source["points"]) == len(target["points"]) and len(source["points"]) > 2:
         return source["points"], target["points"], "audio_phrase_anchors"
     return [source["start"], source["end"]], [target["start"], target["end"]], "boundary_ratio_only"
 
 
+def map_edge(value, a, b, edge):
+    # A gap has two answers at a shared cut. Use the preceding island for
+    # an out-point, the following one for an in-point. Never blend the jump.
+    for i in range(1,len(a)):
+        dx,dy=a[i]-a[i-1],b[i]-b[i-1]
+        if min(dx,dy)>.025 or max(dx,dy)<.20:
+            continue
+        if a[i-1]<=value<=a[i]:
+            k=i if edge=="start" else i-1
+            return b[k]+value-a[k]
+    return interpolate(value,a,b)
+
+
 def map_event(event: dict, source: dict, target: dict, audio: dict) -> tuple[dict, str]:
     a, b, basis = pair_points(source, target, audio)
+    if basis == "dual-spectrum-v1" and (event["start"] < a[0] or event["end"] > a[-1]):
+        raise ValueError("超出已核实的音频区间")
+    if basis == "dual-spectrum-v1":
+        return event | dict(start=round(map_edge(event["start"],a,b,"start"),6),
+                            end=round(map_edge(event["end"],a,b,"end"),6)), basis
     return event | dict(start=round(interpolate(event["start"], a, b), 6),
                         end=round(interpolate(event["end"], a, b), 6)), basis
 
@@ -154,6 +172,8 @@ def crosscheck(events: list[dict], rows: list[dict], audio: dict) -> list[dict]:
                     try:
                         prediction, basis = map_event(by_id[source["ids"][slot]], source, target, audio)
                     except ValueError:
+                        continue
+                    if prediction["end"] <= prediction["start"]:
                         continue
                     predictions.append(prediction)
                     bases.add(basis)
@@ -194,7 +214,7 @@ def transfer_phrases(events: list[dict], edited: list[dict], rows: list[dict], a
                 if any(abs(edited[index][k]-events[index][k]) > .001 for k in ("start", "end")):
                     item.update(status="manual", reason="preserved_target_edit")
                     continue
-                if reference is None or not target["evidence"]:
+                if reference is None or not target["evidence"] or target["evidence"].endswith("待音频核对"):
                     item["reason"] = "correspondence_or_reference_pending"
                     continue
                 if slot >= len(reference["ids"]) or reference["ids"][slot] is None:
@@ -224,7 +244,8 @@ def prepare_phrases(events: list[dict], plan: Path, duration: float, output: Pat
     if (output / "selection.tsv").exists() and not phrase_mode(output):
         raise ValueError("已有旧整轮参考，请保留旧结构目录后再建立乐句版本")
     if not plan.exists():
-        write_tsv(plan, draft_phrases(events, duration), PHRASE_FIELDS)
+        from phrase_discovery import discover
+        write_tsv(plan, discover(events, duration, plan.parent.parent/"work/vocals.wav"), PHRASE_FIELDS + COMPARISON_FIELDS)
     rows = load_phrases(plan, events, duration)
     original = output / "source-events.tsv"
     if original.exists():
@@ -242,12 +263,18 @@ def prepare_phrases(events: list[dict], plan: Path, duration: float, output: Pat
     report.write_text("\n".join([
         "整曲结构与乐句复用", f"共{len(events)}句，{len(group_rows(rows))}组对应乐句",
         "先核对整曲完整分组与变体，默认reference=no；各遍原始SOFA和音频锚点交给现有编辑器并列查看及平均预览",
-        "自动草拟的重复文字尚未证明音乐相同，核对音频后填写evidence和独立区间边界",
+        "草拟分组需核对音频、变词及遗漏，确认后补充evidence和区间边界，核实全曲后填写group_complete=yes",
         "reference.srt保留整曲，不截短媒体；现有编辑器的校对ASS由structure-editor-export生成",
         "时间和演唱归属分别保存；演唱者不随重复结构自动复制",
         "校对保存后导回，生成整曲候选；全曲只沿用原有一次人工确认", "",
     ]), encoding="utf-8")
     return dict(reference=reference, report=report)
+
+
+class AudioMaps(dict):
+    def __init__(self):
+        super().__init__()
+        self.methods = {}
 
 
 def audio_maps(output: Path, plan: Path, source: Path) -> dict:
@@ -259,7 +286,7 @@ def audio_maps(output: Path, plan: Path, source: Path) -> dict:
     if meta != {"plan": fingerprint(plan), "source": str(source.resolve()),
                 "size": str(stat.st_size), "mtime_ns": str(stat.st_mtime_ns)}:
         raise ValueError("音频对应关系已过期，请重新运行structure-audio或明确停用旧audio-pairs.tsv")
-    result = {}
+    result = AudioMaps()
     for row in read_tsv(table):
         a = [seconds(v) for v in row["source_points"].split("|")]
         b = [seconds(v) for v in row["target_points"].split("|")]
@@ -267,7 +294,10 @@ def audio_maps(output: Path, plan: Path, source: Path) -> dict:
             raise ValueError("音频对应锚点无效")
         key = (row["group"], row["source"], row["target"])
         result[key] = (a, b)
-        result[(key[0], key[2], key[1])] = (b, a)
+        reverse = (key[0], key[2], key[1])
+        result[reverse] = (b, a)
+        if row.get("quality_method")=="dual-spectrum-v1":
+            result.methods[key] = result.methods[reverse] = "dual-spectrum-v1"
     return result
 
 
@@ -280,6 +310,8 @@ def proposed_phrases(events: list[dict], plan: Path, duration: float, output: Pa
     edited = read_srt_against(output / "reference.srt", original)
     audio = audio_maps(output, plan, source)
     result, usage = transfer_phrases(original, edited, rows, audio)
+    from vocal_refine import apply_refinement
+    apply_refinement(output, original, result, usage, duration)
     target = output / "structure-candidate.srt"
     baseline = output / "candidate-events.tsv"
     if write:
@@ -295,20 +327,40 @@ def proposed_phrases(events: list[dict], plan: Path, duration: float, output: Pa
                 if previous_usage.get(after["id"], {}).get("status") == "manual" or any(abs(before[k]-after[k]) > .001 for k in ("start", "end")):
                     result[i].update(start=after["start"], end=after["end"])
                     usage[i].update(status="manual", reason="preserved_final_candidate_edit")
+        for i in range(len(result)-1):
+            if usage[i]["reason"]=="local_sofa_checked_shared_end" and usage[i+1]["status"]=="manual":
+                result[i] = dict(original[i])
+                usage[i]["reason"] = "manual_neighbour_conflict"
+            if result[i]["end"] > result[i+1]["start"]:
+                for j in (i,i+1):
+                    if usage[j]["reason"].startswith("local_sofa_checked"):
+                        result[j] = dict(original[j])
+                        usage[j]["reason"] = "manual_neighbour_conflict"
         write_srt(target, result)
         write_tsv(baseline, result, EVENT_FIELDS)
         write_tsv(output / "usage.tsv", usage, USAGE_FIELDS)
-        write_tsv(output / "crosscheck.tsv", crosscheck(original, rows, audio), CROSS_FIELDS)
+        checks = crosscheck(original, rows, audio)
+        write_tsv(output / "crosscheck.tsv", checks, CROSS_FIELDS)
         write_tsv(output / "proposal-input.tsv", [dict(key=k, value=v) for k, v in {
             "plan": fingerprint(plan), "reference": fingerprint(output / "reference.srt"),
             "audio": fingerprint(output / "audio-pairs.tsv") if (output / "audio-pairs.tsv").exists() else "",
+            **({"edges": fingerprint(output / "edge-review.tsv")} if (output / "edge-review.tsv").exists() else {}),
         }.items()], ("key", "value"))
         counts = {s: sum(u["status"] == s for u in usage) for s in ("reference", "mapped", "manual", "local_review")}
-        differences = sorted(crosscheck(original, rows, audio), key=lambda r: max(abs(r["start_difference"]), abs(r["end_difference"])), reverse=True)
+        differences = sorted(checks, key=lambda r: max(abs(r["start_difference"]), abs(r["end_difference"])), reverse=True)
         lines = ["乐句复用与交叉检查", f"参考{counts['reference']}句，映射{counts['mapped']}句，保留人工调整{counts['manual']}句，独有或待核对{counts['local_review']}句",
             "交叉检查只使用不可变初稿与其他出现位置的音频对应，不用复制后的结果验证自身",
             "下面列出偏差较大的位置，偏差是复查线索，不自动判定某遍唱错或字幕错误"]
         lines += [f"第{r['line']}句 {r['original_start']}至{r['original_end']}，其他{r['peer_count']}处预测起止偏差{r['start_difference']:+.3f}/{r['end_difference']:+.3f}秒，依据{r['basis']}" for r in differences[:12]]
+        if (output / "edge-review.tsv").exists():
+            lines.append("局部复核，原始时点和建议均按完整视频秒数记录")
+            for r in read_tsv(output / "edge-review.tsv"):
+                i = next(i for i,e in enumerate(result) if e["id"]==r["line"])
+                edge = {"start":"开始","end":"结束","interval":"区间"}[r["edge"]]
+                adopted = usage[i]["reason"].startswith("local_sofa_checked") and r["proposed"]
+                detail = ("初稿检测" if r["edge"]=="interval" else
+                          f'{r["original"]} → {r["proposed"]}' if adopted else "保留原值或人工调整")
+                lines.append(f'第{r["line"]}句{edge}　{detail}　{r["basis"]}')
         for name, occurrences in group_rows(rows).items():
             singers = {r["performer"] for r in occurrences if r["performer"]}
             if len(singers) > 1:
@@ -316,7 +368,8 @@ def proposed_phrases(events: list[dict], plan: Path, duration: float, output: Pa
         (output / "transfer.txt").write_text("\n".join(lines)+"\n", encoding="utf-8")
     else:
         expected = {"plan": fingerprint(plan), "reference": fingerprint(output / "reference.srt"),
-                    "audio": fingerprint(output / "audio-pairs.tsv") if (output / "audio-pairs.tsv").exists() else ""}
+                    "audio": fingerprint(output / "audio-pairs.tsv") if (output / "audio-pairs.tsv").exists() else "",
+            **({"edges": fingerprint(output / "edge-review.tsv")} if (output / "edge-review.tsv").exists() else {})}
         if {r["key"]: r["value"] for r in read_tsv(output / "proposal-input.tsv")} != expected:
             raise ValueError("乐句、参考或音频映射已变化，请重新生成整曲候选，人工调整将保留")
         result = normalized_events(read_tsv(baseline))

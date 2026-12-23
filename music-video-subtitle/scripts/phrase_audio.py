@@ -1,11 +1,13 @@
 """Independent audio correspondence inside operator-specified repeated phrases.
 
-Runs in the existing SOFA profile for numpy/librosa. It does not run SOFA,
-download weights, classify singers, or modify any subtitle boundary.
+Runs in the existing SOFA profile. Optional local inference records proposals
+separately. Neither the original SOFA run nor any user subtitle is overwritten.
 """
 from __future__ import annotations
 
 import itertools
+import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -60,9 +62,28 @@ def path_points(path, source_start: float, target_start: float,
     return a, b
 
 
+def audio_signature(mv_dir, source):
+    output = mv_dir / "review/structure"
+    alignment = mv_dir / "review/alignment"
+    files = [output/"source-events.tsv", output/"candidate-source.txt", output.parent/"phrases.tsv",
+             mv_dir/"work/sofa-input/vocals.wav", mv_dir/"work/vocals.wav", alignment/"sofa-line-phones.json", alignment/"raw-sofa-current.txt",
+             alignment/"candidates/sofa-only.srt", alignment/"text-only.tsv",
+             mv_dir/"work/sofa-input/htk/words/vocals.lab", output/"audio-pairs.tsv", output/"audio-input.tsv",
+             output/"edge-input.json", output/"edge-review.tsv", output/"audio-correspondence.txt"]
+    signature = {str(p.relative_to(mv_dir)):fingerprint(p) if p.is_file() else None for p in files}
+    artifacts = [source]
+    if os.environ.get("SUBTITLE_RUNTIME_SOFA_MODEL") and os.environ.get("SUBTITLE_RUNTIME_SOFA_TOOL"):
+        artifacts += [Path(os.environ["SUBTITLE_RUNTIME_SOFA_MODEL"]),
+                      Path(os.environ["SUBTITLE_RUNTIME_SOFA_TOOL"])/"onnx_infer.py"]
+    for p in artifacts:
+        stat = p.stat()
+        signature[str(p.resolve())] = [stat.st_size,stat.st_mtime_ns]
+    for filename in ("phrase_audio.py","audio_consensus.py","vocal_refine.py","phrase_discovery.py","phrase_structure.py"):
+        signature[filename] = fingerprint(Path(__file__).with_name(filename))
+    return signature
+
+
 def analyze_phrase_audio(mv_dir: Path) -> Path:
-    import librosa
-    import numpy as np
 
     output = mv_dir / "review" / "structure"
     plan = mv_dir / "review" / "phrases.tsv"
@@ -70,29 +91,66 @@ def analyze_phrase_audio(mv_dir: Path) -> Path:
     source = find_source_video(mv_dir)
     duration = probe_media(source).duration
     rows = load_phrases(plan, events, duration)
+    marker = output/"analysis-cache.json"
+    if marker.is_file() and (output/"audio-correspondence.txt").is_file():
+        try:
+            cached = json.loads(marker.read_text(encoding="utf-8"))
+        except ValueError:
+            cached = None
+        if cached == audio_signature(mv_dir, source):
+            return output/"audio-correspondence.txt"
+    import librosa
+    import numpy as np
     ffmpeg = resolve_binary("ffmpeg")
-    pair_rows, report = [], ["重复乐句音频对应", "采用原片真实音轨的色度特征DTW，结果为映射候选，不自动认定曲式、歌者或字幕正确", ""]
+    pair_rows, report = [], ["重复乐句音频对应", "比较原声与独立人声的局部频谱位移，证据不足时核对色度和MFCC路径，保留候选与未听校状态", ""]
     sr, hop_length = 16000, 800
     with tempfile.TemporaryDirectory(prefix="mv-phrase-audio-") as temporary:
         wav = Path(temporary) / "source.wav"
-        subprocess.run([str(ffmpeg), "-v", "error", "-nostdin", "-y", "-copyts", "-i", str(source),
+        subprocess.run([str(ffmpeg), "-v", "error", "-nostdin", "-y", "-copyts", "-start_at_zero", "-i", str(source), "-map", "0:a:0",
                         "-vn", "-ac", "1", "-af", f"aresample={sr}:async=1:first_pts=0",
                         "-ar", str(sr), "-c:a", "pcm_s16le", str(wav)], check=True)
         y, _ = librosa.load(str(wav), sr=sr, mono=True)
         cache = {}
-        for row in rows:
-            if not row["evidence"]:
-                continue
+        vocal_file = mv_dir / "work/vocals.wav"
+        signals = None
+        by_id = {e["id"]: e for e in events}
+        if vocal_file.is_file() and (output/"candidate-source.txt").is_file() and (
+                Path((output/"candidate-source.txt").read_text(encoding="utf-8").strip()).resolve()
+                == (mv_dir/"review/alignment/candidates/sofa-only.srt").resolve()):
+            from audio_consensus import features, estimate
+            vocal, _ = librosa.load(str(vocal_file), sr=sr, mono=True)
+            if len(vocal) >= sr and abs(len(y)-len(vocal)) < sr*.25:
+                mix_spec, _ = features(y,sr)
+                vocal_spec, vocal_db = features(vocal,sr)
+                signals = mix_spec, vocal_spec
+        def fallback(row):
+            key = row["group"],row["occurrence"]
+            if key in cache:
+                return cache[key]
             clip = y[round(row["start"]*sr):round(row["end"]*sr)]
             if len(clip) < 2048 or float(np.sqrt(np.mean(clip*clip))) < 1e-6:
                 report.append(f"{row['label']}音频过短或近乎静音，保留局部核对")
-                continue
+                return None
             chroma = librosa.feature.chroma_stft(y=clip, sr=sr, n_fft=2048, hop_length=hop_length)
             mfcc = librosa.feature.mfcc(y=clip, sr=sr, n_mfcc=13, n_fft=2048, hop_length=hop_length)[1:]
-            cache[(row["group"], row["occurrence"])] = (chroma, mfcc)
+            cache[key] = (chroma,mfcc)
+            return cache[key]
+
         for name, occurrences in group_rows(rows).items():
             for left, right in itertools.combinations(occurrences, 2):
-                left_features, right_features = (cache.get((name, row["occurrence"])) for row in (left, right))
+                if not left["evidence"] or not right["evidence"]:
+                    continue
+                shift = estimate(left,right,by_id,*signals) if signals else None
+                if shift:
+                    a, b, evidence = shift
+                    pair_rows.append(dict(group=name, source=left["occurrence"], target=right["occurrence"],
+                        source_points="|".join(f"{v:.6f}" for v in a),
+                        target_points="|".join(f"{v:.6f}" for v in b),
+                        mean_cost="", resolution_seconds="0.010", quality="reliable",
+                        quality_method="dual-spectrum-v1", quality_evidence=evidence))
+                    report.append(f"{left['label']} ↔ {right['label']}，{evidence}")
+                    continue
+                left_features,right_features = fallback(left),fallback(right)
                 if left_features is None or right_features is None:
                     continue
                 x, left_mfcc = left_features
@@ -127,6 +185,12 @@ def analyze_phrase_audio(mv_dir: Path) -> Path:
         "plan": fingerprint(plan), "source": str(source.resolve()),
         "size": str(stat.st_size), "mtime_ns": str(stat.st_mtime_ns),
     }.items()], ("key", "value"))
+    if signals:
+        from vocal_refine import refine
+        refine(mv_dir, events, rows, pair_rows, vocal_db, vocal_spec)
+    elif (output/"edge-review.tsv").exists():
+        raise ValueError("分离人声缺失或时长不匹配，旧复核记录不可复用")
     result = output / "audio-correspondence.txt"
     result.write_text("\n".join(report)+"\n", encoding="utf-8")
+    marker.write_text(json.dumps(audio_signature(mv_dir,source)),encoding="utf-8")
     return result

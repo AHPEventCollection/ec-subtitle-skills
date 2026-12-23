@@ -3,7 +3,7 @@ name: music-video-subtitle
 description: 为单曲MV、官方Music Video和短篇音乐影像完成片源取得、官方字幕与网易云歌词对照、中文逐事件匹配、时间轴复核、Whisper口语与SOFA演唱机器对齐、候选人工复对、字幕预览、压制验收、发布文案、现成官方封面、发布待提交检查和核验归档清理；处理MV字幕、歌词匹配、时间轴、该MV的发布准备或B站已有官方投稿的中文歌词弹幕补充时使用
 ---
 
-# 单曲MV双语字幕2.23.0
+# 单曲MV双语字幕2.25.0
 
 MV不要求异盘输出，不采集或输出制作耗时及Token。最终视频、字幕、定稿文案和全部封面统一到同一个成品文件夹，实际输出规则见[集中交付](references/delivery-workflow.md#唯一成品目录)
 
@@ -21,8 +21,8 @@ B站已有经核实的官方投稿、用户选择不另行发布字幕视频时�
 
 |本次任务|本包入口|交付|
 |---|---|---|
-|制作MV字幕|下文官方字幕、机器对齐与人工门禁分支|字幕、视频、编辑器波形与实际检查结果|
-|B站歌词弹幕|[歌词弹幕规则](references/publish-handoff.md#b站歌词弹幕)|目标与时间表、实际发送及公开回读结果、已授权的点赞投币收尾|
+|制作MV字幕|先运行`start`，再按`review/preflight.md`进入对应分支|字幕、视频、编辑器波形与实际检查结果|
+|B站歌词弹幕|[歌词弹幕规则](references/publish-handoff.md#b站歌词弹幕)，优先调用当前项目指定的弹幕发送工具|新做字幕或重新对轴时先交付视频、字幕和同名波形，另按授权准备发送表、发送及回读、点赞投币收尾|
 |微博文案|[文案格式](references/publish-copy-format.md)|标题、正文、来源与制作署名、话题|
 |B站文案|[文案格式](references/publish-copy-format.md)|标题、简介、来源字段、制作署名、标签|
 |小红书文案|[文案格式](references/publish-copy-format.md)|标题、正文、来源与制作署名、话题|
@@ -32,30 +32,35 @@ B站已有经核实的官方投稿、用户选择不另行发布字幕视频时�
 ```powershell
 $env:MV_SUBTITLE_PROJECT_ROOT = "<mv-project-root>"
 $pipeline = "<installed-skill-dir>\scripts\mv_pipeline.py"
-$mvDir = Join-Path $env:MV_SUBTITLE_PROJECT_ROOT "workspace\mvs\<mv-id>"
-python -B $pipeline download --mv-dir $mvDir --url "<official-url>"
-# 已有可靠片源则使用import-source，不重复下载
+python -B $pipeline start --url "<youtube-or-bilibili-url>"
+# 已有本地片源：python -B $pipeline start --source "<source-video>"
+# 已有工作区复检：python -B $pipeline start --mv-dir "<mv-dir>"
+# 需要指定工作区目录名时可额外传入 --mv-dir "<mv-dir>"
 ```
 
-当前工序自动进入绑定的最小Profile：下载只检查`youtube-download`，候选复核和媒体处理只检查`media`，缺少可用画面歌词时间及官方字幕、确需机器对齐时才检查`song`，自然口语才运行Whisper。不临时补PATH或另找Python；实际缺失组件时才查[运行时发现与安装](references/runtime.md)，安装依赖与模型须按用户既有授权或确认的位置执行
+新做字幕或重新对轴，开工直接运行`start`，按输出的`review/preflight.md`进入后续分支；收到UP主空间或频道主页链接时，先确定具体单视频URL再运行`start`。
 
-下载固定使用系统共享`ytdlp-global --auth auto`，优先匿名，必要时仅使用全局入口的专用隔离登录态，不读默认浏览器Cookie、不临时切客户端。保留最高4320p范围内的原选视频和字幕；若音轨不兼容MP4直拷贝，在本次下载中通过同一入口取得同视频的官方兼容音轨并无转码封装。通过核验的片源唯一保存在`review/preview/`，不保留额外原视频副本，视频不降清晰度。具体取源合同按需见[取源范围](references/workflow-start.md)和[YouTube取源](references/youtube-acquisition.md)
+`start`失败或未产生带有效音轨的`review/preview/`片源时直接停止并说明阻塞；禁止绕过`start`自行翻找外部云盘或凑替代文件，禁止用无声画面估轴或继续改稿。
+
+运行时按工序自动切换最小Profile，不在开局通读脚本或预检全部模型；仅缺组件或定点调试时再查[运行时](references/runtime.md)、[取源范围](references/workflow-start.md)和[取源边界](references/youtube-acquisition.md)
 
 ## 先检查片源画面歌词
 
-取得片源后首先执行[片源画面歌词优先](references/source-picture-lyrics.md)，运行`source-visual-audit --mv-dir <mv-dir>`并查看抽帧。固定位置的硬字幕按连续原生帧核定出现、消失及切换边界，复用正文、断句和已有译文；其他特效字幕，特别是动态文字，仍按实际演唱声音制作时间轴，不严格追随动画时间。同曲可混合两种依据，通过`picture-lyrics-prepare`、`picture-lyrics-frames`、`picture-lyrics-build`整理固定字幕，缺少声音时间的动态段进入下方机器对齐分支，可靠的固定边界不被机器结果覆盖。原片已烧录原唱语言且保留时使用`chinese-only`，候选、预览及正式叠加字幕均只新增中文，原文保存在工程对照表
+先查看`start`生成的`review/source-visual-audit/initial/contact-sheet.jpg`并按[片源画面歌词优先](references/source-picture-lyrics.md)判断路线（单步重抽用`source-visual-audit --mv-dir <mv-dir>`）。固定位置的硬字幕按连续原生帧核定出现、消失及切换边界，复用正文、断句和已有译文；其他特效字幕，特别是动态文字，仍按实际演唱声音制作时间轴，不严格追随动画时间。同曲可混合两种依据，通过`picture-lyrics-prepare`、`picture-lyrics-detect`、`picture-lyrics-frames`、`picture-lyrics-build`整理固定字幕，缺少声音时间的动态段进入下方机器对齐分支，可靠的固定边界不被机器结果覆盖。逐句区分固定歌词条与飘动文字。固定歌词条只补中文，按原字高和位置贴近避让；飘动、特效及无固定歌词条的区间保留固定双语。混合片源按参考文件填写fixed-layout.tsv，以layout-preview.ass核对排版
 
 ## 编辑器波形
 
-完整MV字幕任务在取得片源后、首次交付候选预览前，运行内置波形生成入口，官方字幕和机器对齐两条路线都执行。生成与完整预览视频同时间基准、同目录同名的`<视频名>.waveform.json`，随视频及候选SRT或正式ASS一起交付给字幕编辑器
+凡新做字幕或重新对轴，都必须随完整预览视频和同名字幕交付`<视频名>.waveform.json`。这包括沿用官方字幕、按画面硬字幕补中文、机器对齐，以及为B站已有投稿制作歌词弹幕时新做字幕或重新对轴。`start`已自动生成并校验全片波形；仅替换片源或单独补跑时执行：
 
 ```powershell
 python -B $pipeline waveform --mv-dir $mvDir
 ```
 
+交付时直接链接可整夹导入的校对目录。逐一验证提供给用户的校对入口，确认编辑器能从实际交付的字幕文件匹配到同名视频和波形。只在工程预览目录验证通过时，仅提供该目录作为校对入口
+
 波形从预览视频真实音轨提取，覆盖全片，音轨延迟及末尾无音频区间补零；默认每秒80点，最多50万点、10MB。有效且未过期的现有波形直接复用，片源更换后核对并加`--refresh`重新生成；只改字幕时不重复生成。不安装新模型或编辑器，不依赖仓库外的业务脚本，详细格式与回读见[编辑器波形](references/waveform.md)
 
-波形用于人工定位与调轴，不代替听校、不自动修改或批准字幕，不增加发布或归档门禁。只做文案、封面或已有稿件弹幕时不补跑波形
+仅做文案、封面，或直接复用已审定字幕和已核验时间轴整理、发送弹幕时，无需补跑波形。波形用于人工定位与调轴，不代替听校、不自动修改或批准字幕，不增加发布或归档门禁
 
 ## 先分析歌曲结构
 
@@ -77,7 +82,7 @@ python -B $pipeline waveform --mv-dir $mvDir
 
 用户指定采用官方中文字幕时，优先使用已核实的官方中文轨，不查询网易云；与原唱语言轨逐事件核对正文对应及时间，不以网易云或模型译文替换，公开只写`官方自带中字`，省略`中文歌词来源`和`使用模型`两行，工程来源记录保留。用户明确授权确认官方中字后直接出片时，核实对应关系后可进入出片流程
 
-只读[官方字幕与网易云匹配](references/official-subtitles.md)。`download`查询并下载各语言的人工字幕，英文、韩文等同样可以提供原文与初始时间轴，不要求包含日文字符；唯一轨可直接进入复核，多轨先按实际演唱语言选择，不能因歌手是日本人就固定优先日语。可在source/language.txt填写已核实语言代码，或用official-subtitle-prepare --subtitle明确选轨；无法确定时列出候选，不转入缺字幕的机器对齐分支。原文正文和顺序冻结，时间允许按实际演唱审定修订；网易云提供中文与相对时段参考，不能直接替换MV绝对时间
+只读[官方字幕与网易云匹配](references/official-subtitles.md)。`start`会自动带回各语言人工字幕，英文、韩文等同样可以提供原文与初始时间轴，不要求包含日文字符；唯一轨可直接进入复核，多轨先按实际演唱语言选择，不能因歌手是日本人就固定优先日语。可在source/language.txt填写已核实语言代码，或用official-subtitle-prepare --subtitle明确选轨；无法确定时列出候选，不转入缺字幕的机器对齐分支。原文正文和顺序冻结，时间允许按实际演唱审定修订；网易云提供中文与相对时段参考，不能直接替换MV绝对时间
 
 仅在缺少可用中文、需要网易云参考时，运行`official-subtitle-reference`或为`official-subtitle-prepare`加`--reference-netease`。下载及默认准备命令不自动查询网易云。歌词查询自动提取「歌名」及常见视频后缀、清理频道名末尾的官方频道标识，保留`source/title.txt`和`artist.txt`的原始证据。核对前5个网易云候选和`netease-match.tsv`，确认中文覆盖与语义；先整首通读review/official-subtitle/review.md，集中检查漏译、错译、跨行语义和重复句；正确中文不为换文风而重写。少量改动使用line/japanese/chinese三列TSV的--edits一次提交，也可填写`chinese.tsv`并署名本次实际模型
 
@@ -96,7 +101,9 @@ python -B $pipeline official-subtitle-review --mv-dir $mvDir --translation-model
 
 只读[机器对齐与候选隔离](references/alignment-workflow.md)，先取得歌词正文并完成`lyrics-apply`（或完整网易云双语），再运行`build-candidate`。网易云无时间标签的纯文本也是可用正文，原样保存在`lyrics/original.lrc`，送入对齐前只去除元信息和明确的段落标题，保留重复句，不伪造时间；先确定歌曲身份再检查歌词可用性，正确歌曲缺歌词或缺中文时不得改用其他歌曲。已知歌词的演唱固定BS-RoFormer全长分离加纯SOFA时间轴；网易云时间不得输入机器对齐，分离失败不得降级到原混音。Whisper只处理自然口语，三路比较仅在明确要求时运行
 
-机器候选生成后落实已有粗结构的具体句子对应，逐乐句复用与交叉检查，保留差异记录；疑似原生歌词卡须在审定前补完整逐句画面对照
+确认需要机器对齐后，可先运行`prepare-vocals`，同步核对翻译、版本和读音，等分离完成再运行`build-candidate`。遇到英文或特殊读音，按`pronunciation-groups.tsv`集中核对，同曲同文有不同唱法时逐行指定
+
+机器初稿交给[乐句对应流程](references/structure-timing.md)。运行`structure-prepare`后核对整曲各遍、换词和缺句，再运行`structure-audio`与`structure-propose`。原始SOFA、局部复算和人工调整各自保留。使用`structure-editor-export --target candidate`交付整曲并列校对稿，保留所有句子、各遍差异和原有人工确认。疑似原生歌词卡须在审定前补完整逐句画面对照
 
 ## 人工门禁与出片
 
@@ -127,7 +134,7 @@ python -B $pipeline finish --mv-dir $mvDir --candidate "<已确认候选.srt>"
 
 文案集中于`work/publish-copy.md`，默认微博、小红书、B站、视频号；用户明确的平台范围优先。按[MV文案格式](references/publish-copy-format.md)输出标题、正文、来源和话题，各平台按文案规范使用简短制作署名，实际采用官方中文字幕时只写`官方自带中字`并省略来源字段名与模型行，其他来源只署真实中文渠道，自行翻译无外部中文时省略来源行，模型独立署名；技能署名带实际制作时的版本，格式为`使用技能：music-video-subtitle v<实际主次版本>`；MV不采集或输出Token、制作耗时和阶段计时，实际模型与歌词来源记录继续保留。非官方中文来源依据`subtitle/chinese-source.txt`转换为公开渠道文字，不原样复制内部模型翻译记录；官方中文字幕的工程记录保留，公开按上述简写。中文主体并非模型翻译时不将校对模型写成翻译来源，模型行的适用分支按文案规范执行。用户修改过的正式output文案优先于旧草稿
 
-使用模型翻译或校对非官方中文字幕时，在当次制作收尾时从实际会话或调用回执核实完整型号，将用于公开署名的名称单行写入 `subtitle/production-model.txt`。各平台署名使用同一记录，现有发布预检逐平台比对；缺少记录或署名不匹配时先补证据或修正文案再发布。保留该曲实际制作时的记录，改稿时不得用当前会话型号替换
+起草、改写或转用平台文案、单独TXT或弹幕交付说明前，凡需填写`使用模型`，必须先按[制作署名](references/publish-copy-format.md#制作署名)查询本曲该版字幕翻译或校对轮次的模型标识或调用回执。只填查到的完整型号，查不到就暂不写这一行。工程记录只供辅助，缺失不妨碍查证和写稿。禁止凭印象填写、沿用旧稿型号或混入分离和对齐工具
 
 单首歌、单曲MV及独立单曲剪辑不准备章节评论，不提醒编辑视频章节，也不将章节列为缺项。制作统计不纳入发布预检
 
@@ -139,9 +146,11 @@ YouTube来源默认采用本支官方视频的source/source.webp等缩略图，�
 
 ## B站歌词弹幕
 
-这是B站已有官方投稿且不另发字幕视频时的备用交付方式；用户明确指定其他已有稿件补弹幕时，按其目标执行，不将普通转载称为官方投稿。先核实目标视频、分P及时间轴，定稿整曲中文与发送时间表，再按12秒间隔发送、公开回读核验，最后准备动态转发提示。默认仅中文、底部25号暖黄色；双语须另有要求，日语使用默认白色。复用本期审定歌词和已核验时间轴，密集短句按语义合并，不直接逐行照搬SRT
+先判断本次是否需要制作字幕或重新对轴。需要时执行[编辑器波形](#编辑器波形)，即使只准备发送表、不另发字幕视频也要交付波形
 
-发布默认直接接口，浏览器界面操纵为备用线路；实际发送、有限补发、动态文案与授权边界按[歌词弹幕规则](references/publish-handoff.md#b站歌词弹幕)执行。弹幕全部公开核验后，默认续接用户或项目已授权的点赞与1枚硬币收尾，已点赞或已投币分别跳过，并独立回读结果。日常执行只使用已有且已验证的入口，缺少能力时报告具体阻塞，不现场开发脚本或适配器
+这是B站已有官方投稿且不另发字幕视频时的备用交付方式；用户明确指定其他已有稿件补弹幕时，按其目标执行，不将普通转载称为官方投稿。先核实目标视频、分P及时间轴，定稿整曲中文与发送时间表，按授权调用当前项目指定的弹幕发送工具，公开核验和后续互动按项目约定执行。默认仅中文、底部25号暖黄色；双语须另有要求，日语使用默认白色。复用本期审定歌词和已核验时间轴，密集短句按语义合并，不直接逐行照搬SRT
+
+先读当前项目`AGENTS.md`的B站歌词弹幕直发约定。已指定工具时按项目命令预览定稿，获授权后用同一工具提交或续发，沿用其计时和逐条回执。未配置工具时默认直接接口，浏览器界面操作仅作备用。实际发送、有限补发、动态文案与授权边界按[歌词弹幕规则](references/publish-handoff.md#b站歌词弹幕)执行。项目未另定收尾时机时，弹幕全部公开核验后续接用户或项目已授权的点赞与1枚硬币收尾，已点赞或已投币分别跳过，并独立回读结果。日常执行只使用已有且已验证的入口，缺少能力时报告具体阻塞，不现场开发脚本或适配器
 
 ## 归档与清理
 

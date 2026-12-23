@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 from common import (
     MEDIA_SUFFIXES, MP4_COPY_AUDIO, ensure_workspace, probe_media,
@@ -33,12 +35,134 @@ AUTHENTICATION = re.compile(
 
 
 @dataclass(frozen=True)
+class SourceRef:
+    platform: str
+    source_id: str | None
+    canonical_url: str
+    part: int | None = None
+
+
+@dataclass(frozen=True)
 class AcquisitionResult:
     media: Path
     facts: dict[str, str]
     ffprobe: str
     strategy: str
     evidence: Path
+
+
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
+BILIBILI_HOSTS = {
+    "bilibili.com",
+    "www.bilibili.com",
+    "m.bilibili.com",
+    "b23.tv",
+    "www.b23.tv",
+}
+IGNORED_SUBTITLE_TRACKS = {"danmaku", "live_chat"}
+
+
+def _positive_part(query: dict[str, list[str]]) -> int | None:
+    raw = query.get("p", [""])[0].strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+def parse_source_url(url: str) -> SourceRef:
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"片源链接格式无效：{url}")
+    host = parsed.hostname.lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    query = parse_qs(parsed.query)
+
+    if host in YOUTUBE_HOSTS:
+        if parts and (parts[0].startswith("@") or parts[0] in {"channel", "c", "user"}):
+            raise ValueError(f"这是频道主页链接而非单支视频链接，请先确定具体视频URL：{url}")
+        video_id = ""
+        if host in {"youtu.be", "www.youtu.be"}:
+            video_id = parts[0] if parts else ""
+        else:
+            video_id = query.get("v", [""])[0]
+            if not video_id and len(parts) >= 2 and parts[0] in {"shorts", "embed", "live"}:
+                video_id = parts[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            video_id = ""
+        return SourceRef("youtube", video_id or None, cleaned)
+
+    if host == "space.bilibili.com":
+        raise ValueError(f"这是B站UP主空间链接而非单支视频链接，请先确定具体BV视频URL：{url}")
+
+    if host in BILIBILI_HOSTS:
+        part = _positive_part(query)
+        bv_match = re.search(r"\b(BV[0-9A-Za-z]{10})\b", cleaned)
+        if bv_match:
+            bvid = bv_match.group(1)
+            source_id = f"{bvid}-p{part}" if part and part > 1 else bvid
+            return SourceRef("bilibili", source_id, cleaned, part=part)
+        av_match = re.search(r"/(av\d+)(?:/|$|\?)", parsed.path, re.IGNORECASE)
+        if av_match:
+            avid = av_match.group(1).lower()
+            source_id = f"{avid}-p{part}" if part and part > 1 else avid
+            return SourceRef("bilibili", source_id, cleaned, part=part)
+        return SourceRef("bilibili", None, cleaned, part=part)
+
+    return SourceRef("other", None, cleaned)
+
+
+def resolve_source_url(url: str, *, timeout: float = 8.0) -> SourceRef:
+    ref = parse_source_url(url)
+    if ref.platform != "bilibili" or ref.source_id:
+        return ref
+    parsed = urlparse(ref.canonical_url)
+    host = (parsed.hostname or "").lower()
+    if host not in {"b23.tv", "www.b23.tv"}:
+        return ref
+    try:
+        request = Request(
+            ref.canonical_url,
+            method="HEAD",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urlopen(request, timeout=timeout) as response:
+            final_url = response.geturl()
+        resolved = parse_source_url(final_url)
+        if resolved.source_id:
+            return resolved
+    except OSError:
+        pass
+    slug = next((part for part in parsed.path.split("/") if part), "")
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]", "", slug)
+    return SourceRef(
+        "bilibili",
+        f"b23-{safe_slug}" if safe_slug else None,
+        ref.canonical_url,
+        part=ref.part,
+    )
+
+
+def default_mv_id_for_url(url: str) -> str:
+    ref = resolve_source_url(url)
+    if ref.source_id:
+        return ref.source_id
+    raise ValueError("无法从链接自动识别视频ID（支持YouTube和Bilibili），请显式传入--mv-dir")
+
+
+def default_mv_id_for_source(source: Path) -> str:
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", source.stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._")
+    if not stem:
+        raise ValueError(f"无法从文件名推导工作区名称，请显式传入--mv-dir：{source}")
+    return stem[:80].rstrip(" ._")
 
 
 def _parse_markers(stdout: str) -> dict[str, str]:
@@ -50,7 +174,10 @@ def _parse_markers(stdout: str) -> dict[str, str]:
         normalized = key.removeprefix("__YTDLP_GLOBAL_").strip("_").lower()
         if normalized == "channel":
             normalized = "artist"
-        result[normalized] = re.sub(r"\s+", " ", value).strip()
+        cleaned = re.sub(r"\s+", " ", value).strip()
+        if cleaned in {"NA", "None"}:
+            cleaned = ""
+        result[normalized] = cleaned
     return result
 
 
@@ -66,9 +193,14 @@ def _parse_global_payload(output: str) -> dict[str, Any]:
 
 
 def _error_class(output: str) -> str:
-    status = _parse_global_payload(output).get("status")
-    if status in {"video-not-ready", "download-stalled"}:
+    payload = _parse_global_payload(output)
+    status = payload.get("status")
+    if status and status not in {"verified", "download-failed"}:
         return status
+    if status == "download-failed":
+        # The outer transcript can include a superseded anonymous login prompt.
+        output = str(payload.get("output_tail") or "")
+        return "client-or-challenge" if CLIENT_FAILURE.search(output) else status
     if RATE_LIMIT.search(output):
         return "rate-limited"
     if AUTHENTICATION.search(output):
@@ -275,6 +407,8 @@ def acquire_source(
     if staging.exists():
         raise FileExistsError(f"存在上次未完成的下载，请先核对暂存片源：{staging}")
     staging.mkdir(parents=True)
+    source_ref = parse_source_url(url)
+    sub_langs = "all,-live_chat,-danmaku" if source_ref.platform == "bilibili" else "all,-live_chat"
     downloader_command = _global_downloader_command()
     base_command = [
         *downloader_command,
@@ -296,13 +430,15 @@ def acquire_source(
         "--write-thumbnail",
         "--write-subs",
         "--sub-langs",
-        "all,-live_chat",
+        sub_langs,
     ]
     child_env = os.environ.copy()
     child_env["PYTHONIOENCODING"] = "utf-8"
     audit: dict[str, Any] = {
         "schema": "music-video-subtitle/source-acquisition/v1",
         "url": url,
+        "platform": source_ref.platform,
+        "source_id": source_ref.source_id,
         "runtime_root": str(runtime),
         "python": python,
         "downloader_command": downloader_command,
@@ -325,8 +461,32 @@ def acquire_source(
             )
             output = "\n".join(filter(None, (completed.stdout, completed.stderr)))
             global_payload = _parse_global_payload(output)
+            audit["authentication"] = global_payload.get("authentication")
             classification = None if completed.returncode == 0 else _error_class(output)
-            subtitle_error = _subtitle_error(output)
+            subtitle_error = None
+            if completed.returncode:
+                subtitle_error = _subtitle_error(global_payload.get("output_tail") or output)
+            else:
+                tracks = _parse_markers(completed.stdout).get("tracks", "")
+                if tracks.startswith("["):
+                    try:
+                        declared = json.loads(tracks)
+                    except json.JSONDecodeError:
+                        declared = None
+                    if isinstance(declared, list) and declared:
+                        manual_declared = [
+                            item
+                            for item in declared
+                            if str(item).strip().casefold() not in IGNORED_SUBTITLE_TRACKS
+                        ]
+                        if manual_declared:
+                            audit["declared_subtitle_tracks"] = manual_declared
+                            sidecars = [p for p in staging.iterdir()
+                                        if p.suffix.lower() in {".vtt", ".srt", ".ass", ".ssa", ".ttml", ".json3"}
+                                        and p.is_file() and p.stat().st_size]
+                            if len(sidecars) < len(manual_declared):
+                                subtitle_error = ("empty-data" if "Did not get any data blocks" in output
+                                                  else "missing-sidecar")
             audit["attempts"].append(
                 {
                     "strategy": strategy,
@@ -356,6 +516,7 @@ def acquire_source(
                         filter(None, (completed.stdout, completed.stderr))
                     )
                     global_payload = _parse_global_payload(output)
+                    audit["authentication"] = global_payload.get("authentication")
                     classification = (
                         None if completed.returncode == 0 else _error_class(output)
                     )
@@ -381,6 +542,9 @@ def acquire_source(
 
             facts = _parse_markers(completed.stdout)
             facts["url"] = url
+            facts["platform"] = source_ref.platform
+            if source_ref.source_id and not facts.get("id"):
+                facts["id"] = source_ref.source_id
             media_value = facts.get("file")
             if not media_value:
                 raise RuntimeError("ytdlp-global没有返回最终媒体路径")

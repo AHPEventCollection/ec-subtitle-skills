@@ -1,6 +1,7 @@
 """Read-only SOFA phone evidence and separated-vocal silence diagnostics."""
 from __future__ import annotations
 
+from functools import lru_cache
 import sys
 import wave
 from array import array
@@ -86,6 +87,12 @@ def _rms(data: bytes, width: int) -> float:
 
 
 def vocal_silences(vocals: Path) -> list[tuple[float, float]]:
+    stat = vocals.stat()
+    return list(_scan(vocals,stat.st_size,stat.st_mtime_ns))
+
+
+@lru_cache(maxsize=2)
+def _scan(vocals: Path, size_bytes: int, mtime_ns: int) -> list[tuple[float, float]]:
     """Scan all PCM channels together, without downmix cancellation or reading the entire WAV."""
     if vocals.name != "vocals.wav":
         raise ValueError("静音诊断只接受分离后的vocals.wav")
@@ -112,6 +119,33 @@ def vocal_silences(vocals: Path) -> list[tuple[float, float]]:
         if quiet_start is not None and cursor - quiet_start >= MIN_SILENCE_SECONDS * rate:
             silences.append((quiet_start / rate, cursor / rate))
     return silences
+
+
+def version_check(vocals: Path, review: Path) -> Path:
+    """Before alignment, flag isolated voice islands without using album times."""
+    from structure_timing import read_tsv, timestamp
+    report = review / "version-check.txt"
+    lines = ["片源版本与人声分布初查", "核对片头片尾短句、喊唱、录音版本及歌词增删，未自动删句或补词"]
+    try:
+        with wave.open(str(vocals)) as audio:
+            duration = audio.getnframes()/audio.getframerate()
+        gaps = vocal_silences(vocals)
+        words = [r for r in read_tsv(review/"text-only.tsv") if r["role"]=="song"]
+        active = duration - sum(b-a for a,b in gaps)
+        if active <= .1 or sum(len(r["phones"].split()) for r in words) > 12*active:
+            lines.append("正文音素密度偏高，核对是否使用了更长版本的歌词或存在人声缺失")
+        for i,(a,b) in enumerate(gaps):
+            if b-a<3.5 or b>=duration:
+                continue
+            next_gap = gaps[i+1][0] if i+1<len(gaps) else duration
+            if b>duration*.7 or next_gap-b<8:
+                lines.append(f"{timestamp(b)}至{timestamp(next_gap)}　长停顿后重新出声，核对是否对白或额外重复")
+        if len(lines)==2:
+            lines.append("未检出上述异常，仍按片源核对歌词顺序及增删")
+    except (OSError, EOFError, ValueError, wave.Error) as error:
+        lines.append(f"人声检查未完成　{error}")
+    report.write_text("\n".join(lines)+"\n",encoding="utf-8")
+    return report
 
 
 def diagnose_silence(vocals: Path, lines: list[dict]) -> tuple[dict, list[dict]]:

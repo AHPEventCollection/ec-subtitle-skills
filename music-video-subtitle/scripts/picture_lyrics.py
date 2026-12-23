@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import csv
 import re
-import subprocess
 from pathlib import Path
 
 from common import (
@@ -219,8 +218,8 @@ def sample_picture_lyrics_frames(
     duration = float(probe_media(source, ffprobe_value).duration)
     if duration <= 0:
         raise ValueError("片源时长无效")
-    if step < 0.05:
-        raise ValueError("抽帧步长不能小于0.05秒")
+    if step < 0.001:
+        raise ValueError("抽帧步长不能小于0.001秒")
     if window < 0:
         raise ValueError("边界抽帧窗口不能为负")
 
@@ -279,32 +278,16 @@ def sample_picture_lyrics_frames(
     folder.mkdir(parents=True, exist_ok=True)
     frame_paths: list[Path] = []
     report_lines = ["# 画面歌词加密抽帧", ""]
-    for index, (tag, point) in enumerate(samples, start=1):
-        frame = folder / f"frame-{index:03d}.jpg"
-        subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                f"{point:.3f}",
-                "-i",
-                str(source),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=960:-2",
-                str(frame),
-            ],
-            check=True,
-        )
+    from frame_sampling import sample
+    files = [folder/f"frame-{i+1:03d}.jpg" for i in range(len(samples))]
+    points = [p for _,p in samples]
+    actual = sample(source,ffmpeg,points,files=files)
+    for index, ((tag, point),frame) in enumerate(zip(samples,files), start=1):
         if not frame.is_file() or not frame.stat().st_size:
             raise RuntimeError(f"加密抽帧失败：{format_review_timestamp(point)}")
         frame_paths.append(frame)
         report_lines.append(
-            f"- {frame.name}　{tag}　{format_review_timestamp(point)}"
+            f"- {frame.name}　{tag}　{format_review_timestamp(point)}　PTS {actual[index-1]:.6f}"
         )
 
     sheets: list[Path] = []
@@ -362,6 +345,12 @@ def _validated_picture_cues(
             raise ValueError(f"画面歌词时间表第{index}行缺少start或end时间")
         start = parse_review_timestamp(row["start"])
         end = parse_review_timestamp(row["end"])
+        note = row["source_note"].strip()
+        if not note or note in {"pending-frame-timing","coarse-candidate-unverified"}:
+            raise ValueError(f"画面歌词第{index}句还未核定起止依据")
+        if note.startswith("fixed-frame:"):
+            from frame_sampling import verified_times
+            start,end = verified_times(mv_dir,find_source_video(mv_dir),note,start,end)
         if start < 0 or end <= start:
             raise ValueError(f"画面歌词时间表第{index}行时间非法")
         if start < previous_end - 0.001:
@@ -431,6 +420,10 @@ def build_picture_lyrics_candidate(
 
     candidate = mv_dir / "review" / "alignment" / "candidates" / "picture-lyrics.srt"
     write_text(candidate, render_srt(cues))
+    layout_cues,bars=picture_layout(mv_dir,cues)
+    if bars:
+        from subtitle_io import render_ass
+        write_text(review_dir/"layout-preview.ass",render_ass(layout_cues,mv_dir.name,fixed_bars=bars))
     check_lines = [
         "# 画面歌词候选检查",
         "",
@@ -483,3 +476,25 @@ def validate_picture_lyrics_candidate(mv_dir: Path, candidate: Path) -> None:
             or expected.japanese != actual.japanese
         ):
             raise ValueError(f"第{index}条画面歌词候选与timeline.tsv不一致")
+
+
+def picture_layout(mv_dir, cues):
+    """Use measured strip geometry only for the matching verified frames."""
+    from subtitle_io import Cue
+    from structure_timing import read_tsv
+    folder=mv_dir/"review/picture-lyrics"
+    table=folder/"fixed-layout.tsv"
+    if not table.exists():
+        return cues,None
+    rows=read_picture_timeline(folder/"timeline.tsv")
+    bars={}
+    for row in read_tsv(table):
+        i=int(row["line"])
+        if (i in bars or not 1<=i<=len(rows) or not row["source_note"].startswith("fixed-frame:")
+                or rows[i-1]["source_note"]!=row["source_note"]):
+            raise ValueError("歌词条位置须绑定唯一且已核定的画面行")
+        bars[i]=tuple(int(row[k]) for k in ("center_x","top","glyph_height"))
+    if not bars or set(bars)!={i for i,r in enumerate(rows,1) if r["source_note"].startswith("fixed-frame:")}:
+        raise ValueError("请补齐固定歌词条位置")
+    return [Cue(c.start,c.end,c.chinese,"" if i in bars else row["original"])
+            for i,(c,row) in enumerate(zip(cues,rows,strict=True),1)],bars

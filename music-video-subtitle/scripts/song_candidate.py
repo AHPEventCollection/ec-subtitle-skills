@@ -62,7 +62,8 @@ def _extract_mix(
         "-y",
         "-i",
         str(source),
-        "-vn",
+        "-map", "0:a:0",
+        "-vn", "-af", "aresample=44100:async=1:first_pts=0",
         "-ac",
         "2",
         "-ar",
@@ -139,7 +140,17 @@ def _prepare_vocals(
     sample_vocals.parent.mkdir(parents=True, exist_ok=True)
     if not _fresh(sample_mix, source):
         _extract_mix(source, sample_mix, ffmpeg, seconds=15)
-    if not _fresh(sample_vocals, sample_mix, model):
+    vocals = work / "vocals.wav"
+    sample_needed = not _fresh(sample_vocals, sample_mix, model)
+    full_needed = not _fresh(vocals, mix, model)
+    if sample_needed and full_needed:
+        _run([str(python), str(Path(__file__).with_name("separator_cli.py")), "--pair",
+              str(model), str(sample_mix), str(mix), str(sample_vocals), str(vocals),
+              str(int(use_autocast))], env=env)
+        if not (_fresh(vocals, mix, model) and _fresh(sample_vocals, sample_mix, model)):
+            raise RuntimeError("分离样本或全曲人声未生成")
+        return vocals
+    if sample_needed:
         _separate(
             sample_mix,
             sample_vocals,
@@ -149,12 +160,25 @@ def _prepare_vocals(
             use_autocast=use_autocast,
         )
 
-    vocals = work / "vocals.wav"
-    if not _fresh(vocals, mix, model):
+    if full_needed:
         _separate(
             mix, vocals, python=python, env=env, model=model, use_autocast=use_autocast
         )
     return vocals
+
+
+def prepare_vocals(mv_dir: Path, runtime_root: str | None = None) -> Path:
+    """Independent job after source review. Never reads lyrics or translation."""
+    from official_subtitle import discover_official_subtitle
+    mv_dir = ensure_workspace(mv_dir)
+    if discover_official_subtitle(mv_dir):
+        raise ValueError("已有官方字幕，先核对来源")
+    state = doctor_state("song", runtime_root, str(common.project_root_for_mv(mv_dir)),
+                         only_profile="separator")
+    if not state["ready"]:
+        raise RuntimeError("人声分离运行时未就绪")
+    root = Path(state["runtime_root"])
+    return _prepare_vocals(mv_dir, find_source_video(mv_dir), state, root, load_json(root / "runtime.json"))
 
 
 def _prepare_sofa(
@@ -277,7 +301,17 @@ def _sample_source_frames(mv_dir: Path, source: Path, ffmpeg: str) -> Path:
     frames = audit_dir / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     first = frames / "frame-001.jpg"
-    if not _fresh(first, source):
+    initial = audit_dir/"initial"
+    stamp = initial/"source.txt"
+    stat = source.stat()
+    reused = (stamp.is_file() and stamp.read_text(encoding="utf-8")==f"{stat.st_size}/{stat.st_mtime_ns}"
+              and all((initial/f"frame-{i:03d}.jpg").is_file() and (initial/f"frame-{i:03d}.jpg").stat().st_size
+                      for i in range(1,13)))
+    if reused:
+        for i in range(1,13):
+            name = f"frame-{i:03d}.jpg"
+            shutil.copy2(initial/name,frames/name)
+    elif not _fresh(first, source):
         _run(
             [
                 ffmpeg,
@@ -306,7 +340,7 @@ def _sample_source_frames(mv_dir: Path, source: Path, ffmpeg: str) -> Path:
             [
                 "# MV源画面文字抽样",
                 "",
-                "- 抽样间隔　20秒",
+                "- 复用同一片源的12个前置检查点" if reused else "- 抽样间隔　20秒",
                 "- 代表帧上限　12",
                 f"- 实际代表帧　{len(sampled)}",
                 "- 本项是补充抽样，不能代替取源后的source-visual-audit前置检查",
@@ -318,6 +352,29 @@ def _sample_source_frames(mv_dir: Path, source: Path, ffmpeg: str) -> Path:
     return report
 
 
+def cached_song_inputs(mv_dir, source, root, manifest):
+    """Only skip GPU preflight if neither GPU subprocess will be invoked."""
+    work = mv_dir / "work"
+    folder = work / "sofa-input"
+    try:
+        profiles = manifest["profiles"]
+        sep = resolve_relative(root, profiles["separator"]["artifacts"]["separator_model"])
+        sofa = profiles["sofa"]["artifacts"]
+        model = resolve_relative(root,sofa["sofa_model"])
+        infer = resolve_relative(root,sofa["sofa_tool"]) / "onnx_infer.py"
+        return all((
+            _fresh(work/"mix.wav",source),
+            _fresh(work/"separation-sample.wav",source),
+            _fresh(work/"separation-sample/vocals.wav",work/"separation-sample.wav",sep),
+            _fresh(work/"vocals.wav",work/"mix.wav",sep),
+            _fresh(folder/"vocals.wav",work/"vocals.wav"),
+            _fresh(folder/"vocals.lab",mv_dir/"review/alignment/song.lab"),
+            _fresh(folder/"htk/words/vocals.lab",folder/"vocals.lab",folder/"vocals.wav",model,infer),
+        ))
+    except (OSError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
     mv_dir = ensure_workspace(mv_dir)
     from official_subtitle import discover_official_subtitle
@@ -327,27 +384,27 @@ def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
 
     if discover_official_subtitle(mv_dir) is not None:
         raise ValueError("已发现官方人工字幕，请先使用official-subtitle-prepare，不按缺少日文轨启动SOFA")
-    state = doctor_state(
-        "song",
-        runtime_root=runtime_root,
-        project_root=str(common.project_root_for_mv(mv_dir)),
-    )
+    prepare_alignment(mv_dir)
+    pending = _pending_pronunciations(mv_dir)
+    if pending:
+        raise RuntimeError(f"发现{pending}行读音疑点，见pronunciation-review.tsv，按原文集中核对后续跑")
+    source = find_source_video(mv_dir)
+    project = str(common.project_root_for_mv(mv_dir))
+    from runtime_manager import choose_runtime_root
+    bound, _ = choose_runtime_root(runtime_root,project)
+    reuse = bound and cached_song_inputs(mv_dir,source,bound,load_json(bound/"runtime.json"))
+    state = doctor_state("song",runtime_root=runtime_root,project_root=project,
+                         only_profile="base" if reuse else None)
     if not state["ready"]:
         raise RuntimeError("song运行时未就绪：" + "；".join(state.get("issues", [])))
     root = Path(state["runtime_root"])
     manifest = load_json(root / "runtime.json")
 
-    prepare_alignment(mv_dir)
-    pending = _pending_pronunciations(mv_dir)
-    if pending:
-        raise RuntimeError(
-            f"发现{pending}行真实读音疑点，请仅在lyrics/pronunciation-overrides.tsv补充确认项后重跑"
-        )
-
-    source = find_source_video(mv_dir)
     visual_audit = _sample_source_frames(mv_dir, source, state["executables"]["ffmpeg"])
     vocals = _prepare_vocals(mv_dir, source, state, root, manifest)
     preflight_alignment(mv_dir, "sofa", state["executables"]["ffprobe"])
+    from sofa_phone_evidence import version_check
+    version_report = version_check(vocals,mv_dir/"review/alignment")
     htk = _prepare_sofa(mv_dir, vocals, root, manifest)
     candidate = build_sofa_candidate(mv_dir, htk)
     candidate_check = validate_alignment_candidates(mv_dir, "sofa")
@@ -365,6 +422,8 @@ def build_song_candidate(mv_dir: Path, runtime_root: str | None = None) -> Path:
                 "",
                 f"- 运行时状态　{state['status']}",
                 f"- 分离人声　{vocals}",
+                f"- 缓存核对　{'复用分离人声及全曲HTK' if reuse else '逐项检查分离与SOFA输入'}",
+                f"- 版本初查　{version_report}",
                 f"- SOFA输出　{htk}",
                 f"- 画面文字抽样　{visual_audit}",
                 f"- 字幕候选　{candidate}",

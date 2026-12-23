@@ -39,7 +39,7 @@
 3. 取得日中歌词并核对正文顺序、重复、改词和语气词；接受网易云无时间标签正文，不将其误判为空歌词，不伪造时间，也不因正确歌曲缺中文而采用其他歌曲。网易云缺中文或中文不全时，`lyrics`自动运行`lyrics-prepare`生成去时间戳的纯文本`lyrics/translation.tsv`（已有`original.lrc`也可手动运行`lyrics-prepare`）；直接编辑该本地待译表补齐`chinese`列后运行`lyrics-apply --mv-dir <mv-dir> --translation-model "<实际模型名>"`输出无时间戳`lyrics/chinese.lrc`并登记来源，禁止另存带录音室时间戳的中文LRC
 4. 交接记录只写客观文件事实与缺项（如“已生成`lyrics/translation.tsv`，待填写`chinese`列后运行`lyrics-apply`”），不得把“需用户重新粘贴或上传歌词”写入交接文件；本地原文或待译表已落盘时直接基于该文件继续
 5. 精修前由执行者分析整曲段落、重复乐句和演唱关系，写入`review/structure/整曲结构.txt`；常用词由`references/common-readings.tsv`处理，逐曲例外只写稀疏`lyrics/pronunciation-overrides.tsv`
-6. 运行`build-candidate`，自动完成真实doctor、无时间输入、最多12帧非阻塞画面抽样、15秒分离样本、完整人声、SOFA、AP/SP转换和结构验证
+6. 确认分离路线后可在译词和读音核对期间运行`prepare-vocals --mv-dir <mv-dir>`，同一工程等分离结束再运行`build-candidate`。直接运行后者也会补全缺项。初次分离先验证15秒样本，复用同一次模型加载分离整曲。相同片源复用12帧前置抽样。核对`review/alignment/version-check.txt`中的长停顿、末段声音和音素密度提示，检查对白、版本增删或重复喊唱。提示本身不改变歌词或时间轴
 7. `pronunciation-review.tsv`仍有真实疑点、人声分离失败或SOFA正文音素不一致时停止，修正后原命令续跑
 8. 候选固定写入`review/alignment/candidates/`，不生成硬字幕，不修改人工`master.ass`
 9. Whisper不带歌词提示、LRC时间、人工字幕时间或时间窗口运行，只用于MC、自然口语或明确实验
@@ -97,7 +97,7 @@ review/editor/candidate/
 
 句内拆行可调用本Skill的`sofa_phone_evidence.split_phone_line(line, phone_cuts, char_cuts)`。使用从0计数的句内音素偏移，提供对应字符偏移时同时返回各段原文。返回的子句使用各组首尾音素时间，保证正时长和零重叠，供编辑器人工拆句时参考
 
-`candidate-check-sofa.md`沿用长于12秒、短于0.3秒的句长复核，并列出`silence_overlap_anomalies`。以分离后的`work/vocals.wav`按20毫秒计算RMS，连续至少1.5秒低于或等于−45dBFS时计为长静音。歌词首尾伸入超过0.8秒或整句跨过长静音区时记录待复核区间。诊断报告区分检查成功和读取失败，保持候选与人工轴由既有流程管理
+`candidate-check-sofa.md`保留长于12秒、短于0.3秒的句长复核，并对超过8秒的句子提前提示，并列出`silence_overlap_anomalies`。以分离后的`work/vocals.wav`按20毫秒计算RMS，连续至少1.5秒低于或等于−45dBFS时计为长静音。歌词首尾伸入超过0.8秒或整句跨过长静音区时记录待复核区间。诊断报告区分检查成功和读取失败，保持候选与人工轴由既有流程管理
 
 ## 必须停止
 
@@ -135,7 +135,7 @@ python -B $pipeline alignment-prepare --mv-dir $mvDir
 python -B $pipeline alignment-preflight --mv-dir $mvDir
 ```
 
-`alignment-prepare`只把LRC正文顺序、日中正文、角色、读音和音素写入`review/alignment/text-only.tsv`，并证明输出字段不含`start`、`end`、`timestamp`或LRC时间。正式常用词表位于`references/common-readings.tsv`；逐曲特殊读音只在`lyrics/pronunciation-overrides.tsv`写少量确认行，必须绑定行号和原文，不做全歌词覆盖。未被两者解决的英文、数字或疑似注音写入`pronunciation-review.tsv`并停止SOFA
+`alignment-prepare`只把LRC正文顺序、日中正文、角色、读音和音素写入`review/alignment/text-only.tsv`，并证明输出字段不含`start`、`end`、`timestamp`或LRC时间。正式常用词表位于`references/common-readings.tsv`；逐曲特殊读音只在`lyrics/pronunciation-overrides.tsv`写少量确认行，必须绑定行号和原文，不做全歌词覆盖。英文、数字、疑似注音及无法转换的读音会一次列入`pronunciation-review.tsv`，相同原文和问题另按行号汇总到`pronunciation-groups.tsv`。仅在同曲演唱行的原文完全相同且已核读音唯一时复用，多个读音冲突时逐行指定。未解决时停止SOFA，旧音素文件不能绕过检查。只改译文不重写不变的音素序列，人声、音素和工具未变化时复用全长结果，仍核对正文和旧校对稿的对应关系
 
 已知歌词的演唱默认使用纯SOFA。`build-candidate`先自动进入绑定的base Profile并运行真实组件doctor，再用15秒样本验证绑定的BS-RoFormer，生成与源片等长的`work/vocals.wav`，运行SOFA，严格核对正文音素并把AP和SP仅作为静音审计，最后生成可编辑的`sofa-only.srt`候选和审计材料。候选通过结构检查后，复用`review/preview/`中的唯一完整片源，并在同一目录放置与视频同名的候选SRT，播放器打开视频即可自动加载；`candidate-preview.md`同时列出开头、中段、结尾、最长事件和最短事件检查点。本阶段不重新编码视频、不生成ASS、不修改`master.ass`。相同输入已有有效文件时自动复用。MC和自然口语仍显式使用Whisper
 

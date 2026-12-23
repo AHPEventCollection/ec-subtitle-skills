@@ -259,9 +259,11 @@ class LyricsTranslationAndPictureTests(unittest.TestCase):
                 # Test targeted dense frame sampling (both range and boundary modes).
                 sampled_times: list[float] = []
 
-                def fake_ffmpeg(command, **kwargs):
-                    sampled_times.append(float(command[command.index("-ss") + 1]))
-                    Path(command[-1]).write_bytes(b"jpg")
+                def fake_batch(source, ffmpeg, points, *, files):
+                    sampled_times.extend(points)
+                    for item in files:
+                        item.write_bytes(b"jpg")
+                    return points
 
                 media_info = common.MediaInfo(
                     duration=120.0,
@@ -280,7 +282,7 @@ class LyricsTranslationAndPictureTests(unittest.TestCase):
                 with (
                     patch("picture_lyrics.resolve_binary", return_value=Path("ffmpeg")),
                     patch("picture_lyrics.probe_media", return_value=media_info),
-                    patch("picture_lyrics.subprocess.run", side_effect=fake_ffmpeg),
+                    patch("frame_sampling.sample", side_effect=fake_batch) as batch,
                     patch("picture_lyrics.contact_sheet") as sheet,
                 ):
                     range_report = sample_picture_lyrics_frames(
@@ -296,6 +298,7 @@ class LyricsTranslationAndPictureTests(unittest.TestCase):
                     )
                     self.assertTrue(boundary_report.is_file())
                     self.assertEqual(6, len(sampled_times))
+                    self.assertEqual(2, batch.call_count)
                     self.assertEqual(2, sheet.call_count)
 
                 # Build Chinese-only picture-lyrics candidate and promote through build-subtitle -> style -> preview.

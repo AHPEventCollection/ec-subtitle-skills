@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,8 @@ from alignment_workflow import (
 )
 from chinese_source import matches_public_source, read_chinese_source, record_chinese_source
 from common import (
+    MEDIA_SUFFIXES,
+    MediaInfo,
     VERSION,
     delivery_output,
     MP4_COPY_AUDIO,
@@ -28,8 +31,10 @@ from common import (
     media_summary,
     next_version,
     probe_media,
+    project_root,
     project_root_for_mv,
     resolve_binary,
+    workspace_root,
     write_text,
 )
 from delivery_copy import archive_workspace, verify_workspace_archive
@@ -66,7 +71,13 @@ from subtitle_io import (
     parse_review_timestamp,
     render_ass,
 )
-from youtube_acquire import acquire_source
+from youtube_acquire import (
+    SourceRef,
+    acquire_source,
+    default_mv_id_for_source,
+    parse_source_url,
+    resolve_source_url,
+)
 from youtube_cover import prepare_youtube_cover, prepared_youtube_cover, youtube_video_id
 
 PUBLISH_COPY_PLATFORMS = ("微博", "小红书", "B站", "视频号")
@@ -118,17 +129,23 @@ def source_visual_audit(mv_dir: Path) -> Path:
         raise ValueError("片源时长无效")
     folder = mv_dir / "review" / "source-visual-audit" / "initial"
     folder.mkdir(parents=True, exist_ok=True)
-    frames, rows = [], []
-    for i in range(12):
-        point = duration * (i + .5) / 12
-        frame = folder / f"frame-{i + 1:03d}.jpg"
-        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                        "-ss", str(point), "-i", str(source), "-frames:v", "1",
-                        "-vf", "scale=960:-2", str(frame)], check=True)
-        if not frame.is_file() or not frame.stat().st_size:
-            raise RuntimeError("片源检查抽帧失败")
-        frames.append(frame)
-        rows.append(f"- {frame.name}　{format_review_timestamp(point)}")
+    from frame_sampling import sample
+    points = [duration*(i+.5)/12 for i in range(12)]
+    frames = [folder/f"frame-{i+1:03d}.jpg" for i in range(12)]
+    if duration <= 360:
+        actual = sample(source,ffmpeg,points,files=frames)
+    else:
+        # Sparse seeks avoid decoding an entire long programme.
+        actual = points
+        for point,frame in zip(points,frames):
+            subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", str(point), "-i", str(source), "-frames:v", "1",
+                            "-vf", "scale=960:-2", str(frame)], check=True)
+    if any(not frame.is_file() or not frame.stat().st_size for frame in frames):
+        raise RuntimeError("片源检查抽帧失败")
+    rows = [f"- {f.name}　{format_review_timestamp(t)}" for f,t in zip(frames,actual)]
+    stat = source.stat()
+    (folder/"source.txt").write_text(f"{stat.st_size}/{stat.st_mtime_ns}",encoding="utf-8")
     contact_sheet(frames, folder / "contact-sheet.jpg", columns=3)
     report = folder / "audit.md"
     write_text(report, "# 片源歌词前置检查\n\n" + "\n".join(rows)
@@ -191,12 +208,16 @@ def download_source(
     artist = facts.get("artist", "")
     write_text(source_dir / "title.txt", title + "\n")
     write_text(source_dir / "artist.txt", artist + "\n")
+    platform_labels = {"youtube": "YouTube", "bilibili": "Bilibili"}
+    platform_name = platform_labels.get(facts.get("platform", ""))
+    platform_lines = [f"- 来源平台　{platform_name}"] if platform_name else []
     write_text(
         source_dir / "source.md",
         "\n".join(
             [
                 "# MV片源",
                 "",
+                *platform_lines,
                 f"- 官方页面　{facts.get('url', url)}",
                 f"- 标题　{title}",
                 f"- 艺人或频道　{artist}",
@@ -212,6 +233,212 @@ def download_source(
     )
     prepare_official_subtitle_if_present(mv_dir)
     return media
+
+
+def _existing_media_files(mv_dir: Path) -> list[Path]:
+    return sorted(
+        path.resolve()
+        for directory in (mv_dir / "review" / "preview", mv_dir / "source")
+        if directory.is_dir()
+        for path in directory.iterdir()
+        if path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES
+    )
+
+
+def _require_audio_track(media: Path, ffprobe: str | None = None) -> MediaInfo:
+    info = probe_media(media, ffprobe)
+    if info.duration <= 0 or info.width <= 0 or info.height <= 0:
+        raise ValueError(f"片源视频流或时长无效：{media}")
+    if not info.audio_codec:
+        raise ValueError(f"片源缺少音轨，禁止无声画面继续制作或估轴：{media}")
+    return info
+
+
+def _resolve_start_mv_dir(
+    mv_dir: Path | None,
+    url: str | None,
+    source: Path | None,
+) -> tuple[Path, SourceRef | None]:
+    if url and source:
+        raise ValueError("不能同时传入--url和--source")
+    if mv_dir is None and not url and not source:
+        raise ValueError("请至少提供--url（YouTube/Bilibili）、--source（本地片源）或--mv-dir")
+    ref: SourceRef | None = None
+    if url:
+        ref = resolve_source_url(url) if mv_dir is None else parse_source_url(url)
+        if mv_dir is None:
+            if not ref.source_id:
+                raise ValueError(
+                    "无法从链接自动识别视频ID（支持YouTube和Bilibili），请显式传入--mv-dir"
+                )
+            mv_dir = workspace_root() / ref.source_id
+    elif source is not None and mv_dir is None:
+        mv_dir = workspace_root() / default_mv_id_for_source(source)
+    assert mv_dir is not None
+    return ensure_workspace(mv_dir), ref
+
+
+def _detect_workspace_platform(mv_dir: Path, ref: SourceRef | None) -> tuple[str, str]:
+    if ref is not None:
+        return ref.platform, ref.canonical_url
+    evidence = mv_dir / "review" / "source-acquisition.json"
+    if evidence.is_file():
+        try:
+            payload = json.loads(evidence.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        url = str(payload.get("url") or "").strip()
+        platform = str(payload.get("platform") or "").strip()
+        if url:
+            if not platform:
+                try:
+                    platform = parse_source_url(url).platform
+                except ValueError:
+                    platform = "other"
+            return platform, url
+    source_note = mv_dir / "source" / "source.md"
+    if source_note.is_file():
+        urls = re.findall(r"https?://[^\s<>]+", source_note.read_text(encoding="utf-8-sig"))
+        for candidate in urls:
+            try:
+                parsed = parse_source_url(candidate)
+                return parsed.platform, parsed.canonical_url
+            except ValueError:
+                continue
+    return "local", ""
+
+
+def _ensure_visual_audit(mv_dir: Path, media: Path) -> tuple[Path, Path, bool]:
+    folder = mv_dir / "review" / "source-visual-audit" / "initial"
+    report = folder / "audit.md"
+    sheet = folder / "contact-sheet.jpg"
+    stamp = folder / "source.txt"
+    stat = media.stat()
+    expected = f"{stat.st_size}/{stat.st_mtime_ns}"
+    if (
+        report.is_file()
+        and sheet.is_file()
+        and stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == expected
+    ):
+        return report, sheet, True
+    report = source_visual_audit(mv_dir)
+    return report, sheet, False
+
+
+def _inspect_official_subtitle_state(mv_dir: Path) -> tuple[str, Path | None]:
+    review_dir = mv_dir / "review" / "official-subtitle"
+    cues = review_dir / "cues.tsv"
+    review_md = review_dir / "review.md"
+    selection = review_dir / "selection-required.md"
+    if cues.is_file():
+        return "ready", (review_md if review_md.is_file() else cues)
+    if selection.is_file():
+        return "selection-required", selection
+    prepared = prepare_official_subtitle_if_present(mv_dir)
+    if prepared is not None:
+        return "ready", prepared
+    if selection.is_file():
+        return "selection-required", selection
+    evidence = mv_dir / "review" / "source-acquisition.json"
+    if evidence.is_file():
+        try:
+            payload = json.loads(evidence.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        if payload.get("subtitle_status") == "download-failed":
+            return "download-failed", evidence
+    return "none", None
+
+
+def start_mv(
+    mv_dir: Path | None = None,
+    *,
+    url: str | None = None,
+    source: Path | None = None,
+    runtime_root: str | None = None,
+    refresh_waveform: bool = False,
+) -> Path:
+    """One-shot preflight: acquire/reuse audio-verified source, official subs, 12-frame audit, and waveform."""
+    from waveform import generate_preview_waveform
+
+    resolved_dir, ref = _resolve_start_mv_dir(mv_dir, url, source)
+    existing = _existing_media_files(resolved_dir)
+    if len(existing) > 1:
+        raise ValueError(
+            f"预览目录与旧source目录合计必须恰好包含一个片源，当前为{len(existing)}个；请先核对重复文件"
+        )
+    if len(existing) == 1:
+        media = preview_source(resolved_dir)
+        source_action = "reused"
+    elif url:
+        media = download_source(resolved_dir, url, runtime_root)
+        source_action = "downloaded"
+    elif source is not None:
+        media = import_source(resolved_dir, source)
+        source_action = "imported"
+    else:
+        raise FileNotFoundError(
+            f"工作区尚无片源，请提供--url（YouTube/Bilibili）或--source（本地视频）：{resolved_dir}"
+        )
+
+    info = _require_audio_track(media)
+    platform, source_url = _detect_workspace_platform(resolved_dir, ref)
+    official_status, official_path = _inspect_official_subtitle_state(resolved_dir)
+    audit_report, audit_sheet, audit_reused = _ensure_visual_audit(resolved_dir, media)
+    waveform_path = generate_preview_waveform(resolved_dir, refresh=refresh_waveform)
+
+    if official_status == "ready":
+        next_step = (
+            "先查看12帧接触表确认画面硬字幕情况；若以官方字幕为主，核对review/official-subtitle/review.md"
+            "并执行official-subtitle-review（缺少可用中文时先执行official-subtitle-reference）"
+        )
+    elif official_status == "selection-required":
+        next_step = (
+            "先查看12帧接触表确认画面硬字幕情况；存在多条官方字幕轨，按实际演唱语言执行"
+            "official-subtitle-prepare --subtitle <source中对应字幕>"
+        )
+    elif official_status == "download-failed":
+        next_step = (
+            "先查看12帧接触表确认画面硬字幕情况；官方字幕端点下载失败已留档，"
+            "按无官方字幕路线推进并在提升master.ass前重新核对官方字幕"
+        )
+    else:
+        next_step = (
+            "先查看12帧接触表判断是否有成体系画面硬字幕；有则走picture-lyrics分支，"
+            "无则运行lyrics（或lyrics-prepare）并进入BS-RoFormer+SOFA机器对齐"
+        )
+
+    lines = [
+        "# MV前置检查结果",
+        "",
+        f"- 工作区　{resolved_dir}",
+        f"- 来源平台　{platform}",
+        *([f"- 来源链接　{source_url}"] if source_url else []),
+        f"- 片源动作　{source_action}",
+        f"- 预览片源　{media}",
+        *media_summary(info),
+        f"- 官方字幕　{official_status}" + (f"（{official_path}）" if official_path else ""),
+        f"- 画面初筛　{audit_sheet}（{'复用' if audit_reused else '新生成'}；报告：{audit_report}）",
+        f"- 编辑器波形　{waveform_path}",
+        f"- 下一步　{next_step}",
+        "",
+    ]
+    if info.hdr:
+        lines.insert(-1, "- 色彩提示　检测到HDR片源，压制前必须更换SDR片源或明确制定转色方案")
+    preflight_report = resolved_dir / "review" / "preflight.md"
+    write_text(preflight_report, "\n".join(lines))
+    print(f"workspace={resolved_dir}", flush=True)
+    print(f"platform={platform}", flush=True)
+    print(f"source_action={source_action}", flush=True)
+    print(f"media={media}", flush=True)
+    print(f"official_subtitle={official_status}", flush=True)
+    if official_path:
+        print(f"official_subtitle_path={official_path}", flush=True)
+    print(f"visual_audit={audit_sheet}", flush=True)
+    print(f"waveform={waveform_path}", flush=True)
+    print(f"next={next_step}", flush=True)
+    return preflight_report
 
 
 def acquire_lyrics(mv_dir: Path, cookie_file: Path | None = None) -> Path:
@@ -290,7 +517,13 @@ def build_subtitle(mv_dir: Path, candidate: Path) -> Path:
         allow_chinese_only = picture_display_mode(mv_dir) == "chinese-only"
         margin_v = picture_margin_v(mv_dir)
     cues = load_cues(candidate, allow_chinese_only=allow_chinese_only)
-    write_text(destination, render_ass(cues, mv_dir.name, margin_v=margin_v))
+    bars=None
+    if candidate.name=="picture-lyrics.srt":
+        from picture_lyrics import picture_layout
+        cues,bars=picture_layout(mv_dir,cues)
+        if bars:
+            margin_v=58
+    write_text(destination, render_ass(cues, mv_dir.name, margin_v=margin_v, fixed_bars=bars))
     write_text(
         mv_dir / "subtitle" / "review.md",
         "\n".join(
@@ -442,7 +675,9 @@ def preview(
     ffmpeg = resolve_binary("ffmpeg", ffmpeg_value)
     media = probe_media(source, ffprobe_value)
     duration = media.duration
-    luma = [_sample_luma(source, (cue.start + cue.end) / 2, ffmpeg) for cue in cues]
+    from frame_sampling import sample
+    points = [(cue.start+cue.end)/2 for cue in cues]
+    luma = sample(source,ffmpeg,points) if len(points)>6 else [_sample_luma(source,t,ffmpeg) for t in points]
     windows = _preview_windows(cues, luma, duration)
     preview_dir = mv_dir / "review" / "preview"
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -685,6 +920,7 @@ def render(
                 "0:v:0",
                 "-map",
                 "0:a:0?",
+                "-map_chapters", "-1",
                 "-vf",
                 f"subtitles=filename='{_filter_path(styled)}'",
                 *encoder_args,
@@ -826,6 +1062,8 @@ def validate(
     source_info = probe_media(source, ffprobe_value)
     final_info = probe_media(final, ffprobe_value)
     problems: list[str] = []
+    if final_info.chapter_count:
+        problems.append("成品含容器章节")
     if (source_info.width, source_info.height) != (final_info.width, final_info.height):
         problems.append("画面尺寸与源视频不一致")
     if abs(source_info.duration - final_info.duration) > 0.25:
@@ -874,6 +1112,7 @@ def validate(
                 f"- 成品　{final}",
                 f"- 媒体　{final_info.width}×{final_info.height} / {final_info.duration:.3f}秒 / {final_info.video_codec}+{final_info.audio_codec}",
                 f"- 文件大小　{final.stat().st_size / 1048576:.2f}MiB",
+                f"- 容器章节数　{final_info.chapter_count}",
                 *MACHINE_CHECK_RESULTS,
                 "",
                 "## 待人工查看画面",
@@ -1259,6 +1498,17 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser = subparsers.add_parser("init")
     init_parser.add_argument("--mv-dir", required=True, type=Path)
 
+    start_parser = subparsers.add_parser(
+        "start",
+        help="统一前置入口：自动识别YouTube/Bilibili或本地片源，核验音轨、官方字幕、12帧画面初筛与编辑器波形",
+    )
+    start_parser.add_argument("--mv-dir", type=Path, help="省略时按YouTube/Bilibili视频ID或本地文件名自动建于workspace/mvs/")
+    start_input = start_parser.add_mutually_exclusive_group()
+    start_input.add_argument("--url", help="YouTube或Bilibili官方页面链接")
+    start_input.add_argument("--source", type=Path, help="已有可靠本地片源路径")
+    start_parser.add_argument("--runtime-root")
+    start_parser.add_argument("--refresh-waveform", action="store_true", help="强制重新生成编辑器波形")
+
     download_parser = subparsers.add_parser("download")
     download_parser.add_argument("--mv-dir", required=True, type=Path)
     download_parser.add_argument("--url", required=True)
@@ -1311,6 +1561,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pic_prepare_parser.add_argument("--overwrite", action="store_true")
 
+    detect_parser = subparsers.add_parser("picture-lyrics-detect", help="按原始帧时间检测固定字幕区间候选")
+    detect_parser.add_argument("--mv-dir", required=True, type=Path)
+    detect_parser.add_argument("--roi", required=True, help="原片像素x,y,width,height")
+    detect_parser.add_argument("--start", type=float, default=0)
+    detect_parser.add_argument("--end", type=float)
+    detect_parser.add_argument("--dark", action="store_true")
     pic_frames_parser = subparsers.add_parser(
         "picture-lyrics-frames", help="按时间区间或timeline边界加密抽帧，用于核对画面硬字幕切换点"
     )
@@ -1391,6 +1647,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("whisper", "sofa", "combined", "compare"),
     )
 
+    vocals_parser = subparsers.add_parser("prepare-vocals", help="确认机器路线后可与译词及读音核对并行")
+    vocals_parser.add_argument("--mv-dir", required=True, type=Path)
+    vocals_parser.add_argument("--runtime-root")
     candidate_parser = subparsers.add_parser("build-candidate")
     candidate_parser.add_argument("--mv-dir", required=True, type=Path)
     candidate_parser.add_argument("--runtime-root")
@@ -1479,14 +1738,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def dispatch_mv_profile(task, profile, project, script, args, runtime_root):
+    """The dispatcher checks the selected profile before starting its child."""
+    from runtime_manager import choose_runtime_root, load_json, resolve_relative
+    marker = "MV_SUBTITLE_DISPATCH"
+    key = f"{task}|{profile}|{project.resolve()}|{script.resolve()}"
+    parent = os.environ.pop(marker, "")
+    active = os.environ.get("SUBTITLE_RUNTIME_ROOT")
+    if parent == key and active and os.environ.get("SUBTITLE_RUNTIME_PROFILE") == profile:
+        root, _ = choose_runtime_root(runtime_root, str(project))
+        if root and root.resolve() == Path(active).resolve():
+            cfg = load_json(root/"runtime.json")["profiles"][profile]
+            if resolve_relative(root,cfg["python"]).resolve() == Path(sys.executable).resolve():
+                return None
+    os.environ[marker] = key
+    try:
+        return dispatch_script_in_profile(task, profile, project, script, args, runtime_root)
+    finally:
+        os.environ.pop(marker,None)
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = build_parser().parse_args(arguments)
     route = {
+        "start": ("youtube-download" if getattr(args, "url", None) else "media", "base"),
         "download": ("youtube-download", "base"),
         "official-subtitle-review": ("media", "base"),
         "alignment-prepare": ("song", "base"),
         "build-candidate": ("song", "base"),
+        "prepare-vocals": ("media", "base"),
         "structure-audio": ("media", "sofa"),
         "structure-editor-evidence": ("media", "base"),
         "structure-editor-export": ("media", "base"),
@@ -1499,6 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
         "import-source": ("media", "base"),
         "waveform": ("media", "base"),
         "source-visual-audit": ("media", "base"),
+        "picture-lyrics-detect": ("media", "base"),
         "picture-lyrics-frames": ("media", "base"),
         "picture-lyrics-build": ("media", "base"),
         "style": ("media", "base"),
@@ -1511,10 +1793,15 @@ def main(argv: list[str] | None = None) -> int:
         "delivery-check": ("media", "base"),
     }.get(args.action)
     if route:
-        dispatched = dispatch_script_in_profile(
+        dispatch_project = (
+            project_root_for_mv(args.mv_dir)
+            if getattr(args, "mv_dir", None) is not None
+            else project_root()
+        )
+        dispatched = dispatch_mv_profile(
             route[0],
             route[1],
-            project_root_for_mv(args.mv_dir),
+            dispatch_project,
             Path(__file__),
             arguments,
             getattr(args, "runtime_root", None),
@@ -1524,6 +1811,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "init":
             result = initialize(args.mv_dir)
+        elif args.action == "start":
+            result = start_mv(
+                args.mv_dir,
+                url=args.url,
+                source=args.source,
+                runtime_root=args.runtime_root,
+                refresh_waveform=args.refresh_waveform,
+            )
         elif args.action == "download":
             result = download_source(
                 args.mv_dir,
@@ -1562,6 +1857,11 @@ def main(argv: list[str] | None = None) -> int:
                 display_mode=args.display_mode,
                 overwrite=args.overwrite,
             )
+        elif args.action == "picture-lyrics-detect":
+            from frame_sampling import detect
+            mv = ensure_workspace(args.mv_dir)
+            source = preview_source(mv)
+            result = detect(mv,source,probe_media(source),resolve_binary("ffmpeg"),args.roi,args.start,args.end,args.dark)
         elif args.action == "picture-lyrics-frames":
             result = sample_picture_lyrics_frames(
                 args.mv_dir,
@@ -1610,6 +1910,9 @@ def main(argv: list[str] | None = None) -> int:
             result = preflight_alignment(args.mv_dir, args.mode, args.ffprobe)
         elif args.action == "alignment-validate":
             result = validate_alignment_candidates(args.mv_dir, args.mode)
+        elif args.action == "prepare-vocals":
+            from song_candidate import prepare_vocals
+            result = prepare_vocals(args.mv_dir, args.runtime_root)
         elif args.action == "build-candidate":
             result = build_song_candidate(args.mv_dir, args.runtime_root)
         elif args.action == "structure-start":

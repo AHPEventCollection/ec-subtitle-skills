@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 import argparse
 import csv
 import hashlib
@@ -276,12 +278,18 @@ def _pronunciation_overrides(
     return overrides
 
 
-def _reading(text: str) -> str:
+@lru_cache(maxsize=1)
+def _converter():
     try:
         from pykakasi import kakasi
     except ImportError as error:
         raise RuntimeError("缺少pykakasi，无法生成SOFA读音和音素") from error
-    return "".join(token["hira"] for token in kakasi().convert(_reading_source(text)))
+    return kakasi()
+
+
+@lru_cache(maxsize=512)
+def _reading(text: str) -> str:
+    return "".join(token["hira"] for token in _converter().convert(_reading_source(text)))
 
 
 def _phones(reading: str) -> list[str]:
@@ -335,6 +343,15 @@ def prepare_alignment(mv_dir: Path) -> Path:
     overrides = _pronunciation_overrides(
         mv_dir / "lyrics" / "pronunciation-overrides.tsv", japanese
     )
+    approved: dict[str, set[str]] = {}
+    for index, row in overrides.items():
+        if roles[index-1] != "song":
+            continue
+        approved.setdefault(row["japanese"], set()).add(row["reading"])
+    for i, text in enumerate(japanese, 1):
+        if i not in overrides and len(approved.get(text, ())) == 1 and roles[i-1] == "song":
+            overrides[i] = dict(japanese=text, reading=next(iter(approved[text])),
+                                reason="同曲同文唯一已核读音，逐行指定优先")
     rows: list[dict[str, str]] = []
     all_song_phones: list[str] = []
     suspicious: list[tuple[int, str, str]] = []
@@ -344,13 +361,17 @@ def prepare_alignment(mv_dir: Path) -> Path:
     ):
         reading = ""
         phones: list[str] = []
+        reasons: list[str] = []
         if role == "song":
             common_hits = _common_reading_hits(ja)
             override = overrides.get(line_number)
             reading = override["reading"] if override else _reading(ja)
-            phones = _phones(reading)
-            if not phones:
-                raise ValueError(f"第{line_number}行没有可用SOFA音素")
+            try:
+                phones = _phones(reading)
+            except ValueError as exc:
+                reasons.append(str(exc))
+            if not phones and not reasons:
+                reasons.append("没有可用SOFA音素")
             if all_song_phones:
                 all_song_phones.append("SP")
             all_song_phones.extend(phones)
@@ -374,18 +395,17 @@ def prepare_alignment(mv_dir: Path) -> Path:
                         "reason": "、".join(common_hits),
                     }
                 )
-        if line_number not in overrides:
+        if role == "song" and line_number not in overrides:
             residual = ja
             for surface in _common_reading_hits(ja):
                 if surface in COMMON_READING_REPLACEMENTS:
                     residual = residual.replace(surface, "")
-            reasons: list[str] = []
             if SUSPICIOUS_TEXT.search(residual):
                 reasons.append("含未覆盖英文或数字")
             if RUBY_LIKE_TEXT.search(ja):
                 reasons.append("疑似汉字与片假名读音并记")
-            if reasons:
-                suspicious.append((line_number, ja, "、".join(reasons)))
+        if reasons:
+            suspicious.append((line_number, ja, "、".join(reasons)))
         rows.append(
             {
                 "line": str(line_number),
@@ -404,12 +424,20 @@ def prepare_alignment(mv_dir: Path) -> Path:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]), delimiter="\t")
         writer.writeheader()
         writer.writerows(rows)
-    _write_text_if_changed(review_dir / "song.lab", " ".join(all_song_phones) + "\n")
+    if not suspicious:
+        _write_text_if_changed(review_dir / "song.lab", " ".join(all_song_phones) + "\n")
     pronunciation = review_dir / "pronunciation-review.tsv"
     with pronunciation.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
         writer.writerow(("line", "japanese", "reason"))
         writer.writerows(suspicious)
+    repeated = {}
+    for number, text, issue in suspicious:
+        repeated.setdefault((text, issue), []).append(str(number))
+    with (review_dir / "pronunciation-groups.tsv").open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(("lines", "japanese", "reason"))
+        writer.writerows(("|".join(ids), text, issue) for (text, issue),ids in repeated.items())
     with (review_dir / "pronunciation-applied.tsv").open(
         "w", encoding="utf-8-sig", newline=""
     ) as handle:
@@ -434,7 +462,7 @@ def prepare_alignment(mv_dir: Path) -> Path:
         f"- 歌词行数　{len(rows)}",
         f"- 演唱行数　{sum(row['role'] == 'song' for row in rows)}",
         f"- 口语行数　{sum(row['role'] == 'speech' for row in rows)}",
-        f"- 待读音人工确认　{len(suspicious)}",
+        f"- 待读音人工确认　{len(suspicious)}行，{len(repeated)}种原文与问题",
         f"- 已应用常用词或稀疏覆盖　{len(applied)}",
         f"- 输出字段　{','.join(rows[0])}",
         f"- forbidden_fields_absent　{str(forbidden_absent).lower()}",
@@ -517,6 +545,8 @@ def build_sofa_candidate(mv_dir: Path, htk_path: Path | None = None) -> Path:
         flags: list[str] = []
         if duration > 12:
             flags.append("duration_gt_12s")
+        elif duration > 8:
+            flags.append("duration_gt_8s")
         if duration < 0.3:
             flags.append("duration_lt_0.3s")
         reports.append(
@@ -634,6 +664,10 @@ def preflight_alignment(
         "- 候选与人工主字幕　隔离",
     ]
     if mode in SOFA_MODES:
+        from structure_timing import read_tsv
+        pending = review_dir / "pronunciation-review.tsv"
+        if pending.exists() and read_tsv(pending):
+            raise ValueError("pronunciation-review.tsv仍有未确认读音，拒绝使用旧音素")
         source = find_source_video(mv_dir)
         vocals = mv_dir / "work" / "vocals.wav"
         if not vocals.is_file():
@@ -731,7 +765,7 @@ def validate_alignment_candidates(mv_dir: Path, mode: str = "sofa") -> Path:
         sofa_lines = _verified_sofa_lines(review_dir, load_cues(candidates / "sofa-only.srt"))
         for line in sofa_lines:
             duration = _line_duration(line)
-            if duration > 12 or duration < 0.3:
+            if duration > 8 or duration < 0.3:
                 lines.append(f"- 长短句复核　第{line['id']}句 {duration:.3f}s")
         scan, anomalies = diagnose_silence(mv_dir / "work" / "vocals.wav", sofa_lines)
         lines.append(f"- silence_overlap_anomalies　{scan['status']}")

@@ -106,6 +106,10 @@ def attach_comparison(mv_dir: Path, source: Path, events: list[dict], rows: list
                 raise ValueError("音频锚点复核须记录真实依据及可靠性")
             decisions[(r["group"], r["source"], r["target"])] = r
             decisions[(r["group"], r["target"], r["source"])] = r
+    pause_flags = set()
+    if (output/"edge-review.tsv").is_file():
+        pause_flags={r["line"] for r in read_tsv(output/"edge-review.tsv")
+                     if r["basis"].startswith("两遍人声停顿")}
     report = []
     for group in groups:
         occurrences = group_rows(rows)[group["id"]]
@@ -131,9 +135,9 @@ def attach_comparison(mv_dir: Path, source: Path, events: list[dict], rows: list
                 points = ([base["start"], base["end"]], [base["start"], base["end"]])
                 quality, reason, resolution = "reliable", "本遍音频作为共同坐标原点，无字幕时间校准", .05
             elif points:
-                auto = detail.get("quality", "candidate") if detail.get("quality_method") == "chroma-mfcc-v1" else "candidate"
+                auto = detail.get("quality", "candidate") if detail.get("quality_method") in {"chroma-mfcc-v1", "dual-spectrum-v1"} else "candidate"
                 quality = decision.get("quality", auto)
-                reason = "原片音轨色度DTW；" + decision.get("evidence", detail.get("quality_evidence") or "尚未独立核实音频锚点")
+                reason = ("双轨频谱；" if detail.get("quality_method") == "dual-spectrum-v1" else "原片音轨色度DTW；") + decision.get("evidence", detail.get("quality_evidence") or "尚未独立核实音频锚点")
                 resolution = float(detail["resolution_seconds"])
             else:
                 quality, reason, resolution = "candidate", "无可用独立音频锚点", .05
@@ -150,7 +154,13 @@ def attach_comparison(mv_dir: Path, source: Path, events: list[dict], rows: list
                          if slot < len(r["ids"]) and r["ids"][slot] is not None]
                 typical = statistics.median(peers)
                 reason = ""
-                if e["end"]-e["start"] > 3*typical:
+                if cue_id in pause_flags:
+                    reason = "原始断句与两遍人声停顿冲突，保留原值待听校"
+                elif len(peers) == 2 and max(peers) > 2*min(peers):
+                    reason = "两遍时长相差超过一倍，无法只凭两遍确定哪遍异常"
+                elif len(peers) >= 3 and e["end"]-e["start"] < typical/3:
+                    reason = "原始时长不足同槽位中位时长的三分之一"
+                elif e["end"]-e["start"] > 3*typical:
                     reason = "原始时长超过同槽位中位时长3倍，保留原值待听校"
                 elif e["start"] < row["start"] or e["end"] > row["end"]:
                     reason = "原始SOFA边界超出本遍音频区间"

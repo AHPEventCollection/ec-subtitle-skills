@@ -10,7 +10,7 @@ python -B $pipeline structure-start --mv-dir $mvDir
 python -B $pipeline structure-prepare --mv-dir $mvDir --candidate "<初稿.srt>"
 ```
 
-默认准备完整歌曲的reference.srt和review/phrases.tsv，冻结source-events.tsv作为独立初稿。自动按重复文字草拟对应句，边界只是带上下文的搜索窗口，reference=no、evidence为空；这些文字关系不是已确认音乐结构，不能不看音频就填成完成。旋律相同但歌词不同的段落由执行者补入，不要求歌词完全相同
+默认准备完整歌曲的reference.srt和review/phrases.tsv，冻结source-events.tsv作为独立初稿。按整曲歌词顺序、连续相似句、相邻起音和变词位置草拟乐句。连续喊唱优先整块比较，夹在相同歌词之间的增句在其他遍留空。遇到不同词但节奏相似的段落，结合音频核实，补足漏组。各遍边界是搜索窗口，默认reference=no、group_complete=no，自动填写的evidence标明待音频核对。核对出现次数、区间和变词后更新依据，只有整组完整才填group_complete=yes。自动草稿不能直接指定为参考
 
 已有人工文件不覆盖；原始歌词、译文、顺序和事件数保留。初稿正文或断句变化后，保留现有校对稿并重新匹配受影响的句子，不能旧编号直接套新字幕。没有重复时也保留完整歌曲，按普通精修继续，不增加结构审批
 
@@ -41,9 +41,11 @@ python -B $pipeline structure-prepare --mv-dir $mvDir --candidate "<初稿.srt>"
 python -B $pipeline structure-audio --mv-dir $mvDir
 ```
 
-该命令仅复用既有SOFA Profile中的librosa/numpy和FFmpeg，不运行SOFA模型，不新增依赖。对有依据的对应窗口提取原片真实音轨的色度特征，使用DTW求局部时间对应，另用MFCC路径核对可靠性，记录在audio-pairs.tsv，说明在audio-correspondence.txt，具体判据见[重复段资料](repeat-evidence.md)。默认分析步长50ms，长窗口为控制内存可增大步长，实际值写入报告；音乐特征不是精确字头检测，也不是歌者识别
+使用现有SOFA环境。已核对来源的全曲SOFA工程先以10毫秒步长比较原声与分离人声的分窗频谱。两轨位移不一致、节奏变化较大或无分离人声时，再以色度DTW与独立MFCC路径交叉核对，默认步长50毫秒，长窗口可能增大步长。查看audio-pairs.tsv与audio-correspondence.txt，具体判据见[重复段资料](repeat-evidence.md)
 
-映射点严格递增，保留完整窗口，遇到静音或太短片段保留局部复核。输出平均特征距离和锚点数量供执行者判断，不把距离数值冒充已校准的概率。录音室重复、现场速度变化、升调、改旋律均要核对结果；不合适的关系留空或拆成更小乐句，不强套模板
+只对原始SOFA工程的异常边界做局部复算。相同歌词须有另外两遍可靠音频对应且预测接近，节奏异常须有前后起音及本遍人声支持，长尾音须有能量和频谱变化。将待复算片段合并成一次SOFA任务，核对正文音素，再判断起止是否受截取边缘影响。输入、工具或音频未变时复用对应结果。原始时间、预测、局部结果和采用依据写入edge-review.tsv。structure-propose只更新未人工修改且不会产生重叠的候选，保留reference.srt和原始SOFA。交接时核对transfer.txt，仍需全曲校对
+
+映射点严格递增，分窗位移仅覆盖双方可比区间，遇到静音或太短片段保留局部复核。输出平均特征距离和锚点数量供执行者判断，不把距离数值冒充已校准的概率。录音室重复、现场速度变化、升调、改旋律均要核对结果；不合适的关系留空或拆成更小乐句，不强套模板
 
 首尾范围只负责限定搜索，句首句尾必须位于真实演唱位置。不要把每句自身的字幕首尾当作它唯一的两个音乐锚点，否则交叉检查会退化为自我验证
 
@@ -83,3 +85,5 @@ python -B $pipeline build-subtitle --mv-dir $mvDir --candidate "$mvDir/review/st
 ## 旧整轮工程兼容
 
 旧structure.tsv、selection.tsv、reference.srt及usage.tsv保持可读，显式structure-prepare --cycle沿用原有完整一番/二番工具，不就地转换已编辑工程。旧模式的structure-rhythm仍提供拍数候选。新任务默认乐句模式，不再要求完整主歌到副歌才能开始复用；这项调整仅在MV Skill实施，演唱会流程未同步更改
+
+已有分离人声时，新建分组可结合起音间距和人声音高轮廓寻找异词段落。增删位置两侧分开寻找双轨锚点，无法定位的区间保留原始值继续复核。两遍边界相差超过420毫秒时，结合两处人声停顿标记可疑值，证据不足时暂停平均。候选仍须核对换词、缺句和各遍实际起止
